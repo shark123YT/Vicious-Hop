@@ -1,585 +1,434 @@
-if getgenv and getgenv().__VIC_BH_MAIN_LOADED then
-	return
-end
-if getgenv then
-	getgenv().__VIC_BH_MAIN_LOADED = true
-end
-
-if not game:IsLoaded() then
-	game.Loaded:Wait()
-end
-
 local Players = game:GetService("Players")
-local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local PathfindingService = game:GetService("PathfindingService")
 local CoreGui = game:GetService("CoreGui")
-local Workspace = game:GetService("Workspace")
 
 local Player = Players.LocalPlayer
-while not Player do
-	task.wait(0.2)
-	Player = Players.LocalPlayer
-end
+local Remotes = ReplicatedStorage:WaitForChild("Events", 15)
 
-local CONFIG = {
-	RoomKey = "bh_588365383_25d694b5723a498a9a214681",
-	Relay = "https://relay.bubblevichop.party",
-	ClientKey = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0",
-	PlaceId = 1537690962,
-	PollInterval = 4,
-	MaxFindingAge = 240,
-	OrbitRadius = 18,
-	SinceWindow = "2m"
+local queueTeleport =
+	(syn and syn.queue_on_teleport)
+	or queue_on_teleport
+	or (fluxus and fluxus.queue_on_teleport)
+	or (krnl and krnl.queue_on_teleport)
+
+getgenv().HiveBotState = getgenv().HiveBotState or {
+	Generation = 0,
+	Running = true,
+	QueuedForTeleport = false,
 }
 
-local Request = request or http_request or (syn and syn.request)
-local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+local State = getgenv().HiveBotState
+State.Generation += 1
+State.Running = true
+State.QueuedForTeleport = false
 
-local function deriveTopic(room)
-	if #room <= 48 and room:match("^[%w_%-]+$") then
-		return "nh_" .. room
-	end
-	local first, second = 5381, 52711
-	for i = 1, #room do
-		local byte = room:byte(i)
-		first = (first * 33 + byte) % 4294967296
-		second = (second * 31 + byte) % 4294967296
-	end
-	return ("nh_%08x%08x"):format(first, second)
-end
-
-local TOPIC = deriveTopic(CONFIG.RoomKey)
-
-local state = {
-	enabled = true,
-	status = "Starting...",
-	polls = 0,
-	hops = 0,
-	lastJob = "None",
-	lastField = "-",
-	cursor = nil,
-	candidates = {},
-	goneKeys = {},
-	takenJobs = {}
+local App = {
+	Generation = State.Generation,
+	StatusText = "Initializing...",
+	Config = {
+		ClaimRetries = 3,
+		ClaimRetryDelay = 0.35,
+		LoopInterval = 1.0,
+		WaypointTimeout = 6,
+		ArrivalDistance = 5,
+		DefaultPlaceId = game.PlaceId,
+	},
 }
 
-local gui = {}
+function App:IsRunning(gen)
+	return State.Running and State.Generation == (gen or self.Generation)
+end
 
-local function logMsg(text, isWarn)
-	local stamped = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(text))
-	if isWarn then
-		warn("[VicMain] " .. stamped)
-	else
-		print("[VicMain] " .. stamped)
+function App:SetStatus(msg)
+	self.StatusText = tostring(msg)
+	print("[HiveBot] " .. self.StatusText)
+	if self.UI and self.UI.StatusLabel then
+		self.UI.StatusLabel.Text = "Status: " .. self.StatusText
 	end
-
-	if gui.Log then
-		local merged = gui.Log.Text == "" and stamped or (gui.Log.Text .. "\n" .. stamped)
-		local lines = {}
-		for l in string.gmatch(merged, "[^\n]+") do
-			table.insert(lines, l)
-		end
-		while #lines > 13 do
-			table.remove(lines, 1)
-		end
-		gui.Log.Text = table.concat(lines, "\n")
+	if self.UI and self.UI.HiveLabel then
+		local owned = self:OwnHive()
+		self.UI.HiveLabel.Text = "Hive: " .. (owned and owned.Name or "None")
 	end
 end
 
-local function setStatus(text)
-	state.status = text
-	if gui.Status then
-		gui.Status.Text = "Status: " .. text
-	end
-end
-
-local function updateStats()
-	if gui.Stats then
-		gui.Stats.Text = string.format(
-			"Polls: %d | Hops: %d | Field: %s | Job: %s",
-			state.polls,
-			state.hops,
-			state.lastField,
-			string.sub(tostring(state.lastJob), 1, 8)
-		)
-	end
-end
-
-local function buildGui()
-	local sg = Instance.new("ScreenGui")
-	sg.Name = "VicBhMainGui"
-	sg.ResetOnSpawn = false
-
-	local attached = false
-	if gethui then
-		attached = pcall(function()
-			local old = gethui():FindFirstChild("VicBhMainGui")
-			if old then old:Destroy() end
-			sg.Parent = gethui()
-		end) and sg.Parent ~= nil
-	end
-	if not attached then
-		attached = pcall(function()
-			local old = CoreGui:FindFirstChild("VicBhMainGui")
-			if old then old:Destroy() end
-			sg.Parent = CoreGui
-		end) and sg.Parent ~= nil
-	end
-	if not attached then
-		local pGui = Player:WaitForChild("PlayerGui", 10)
-		if pGui then
-			local old = pGui:FindFirstChild("VicBhMainGui")
-			if old then old:Destroy() end
-			sg.Parent = pGui
-			attached = sg.Parent ~= nil
+function App:BuildUI()
+	local parentGui = Player:FindFirstChildOfClass("PlayerGui")
+	pcall(function()
+		if CoreGui and CoreGui:FindFirstChild("HiveBotUI") then
+			CoreGui.HiveBotUI:Destroy()
 		end
+	end)
+	if parentGui and parentGui:FindFirstChild("HiveBotUI") then
+		parentGui.HiveBotUI:Destroy()
 	end
-	if not attached then return end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "HiveBotUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local targetParent = parentGui
+	if not targetParent then
+		pcall(function()
+			targetParent = CoreGui
+		end)
+	end
+	screenGui.Parent = targetParent
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.new(0, 370, 0, 230)
-	frame.Position = UDim2.new(0, 16, 0.5, -115)
-	frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+	frame.Name = "MainFrame"
+	frame.Size = UDim2.fromOffset(270, 165)
+	frame.Position = UDim2.fromOffset(20, 120)
+	frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
 	frame.BorderSizePixel = 0
 	frame.Active = true
 	frame.Draggable = true
-	frame.Parent = sg
-	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+	frame.Parent = screenGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = frame
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -105, 0, 26)
-	title.Position = UDim2.new(0, 10, 0, 6)
+	title.Size = UDim2.new(1, -16, 0, 26)
+	title.Position = UDim2.fromOffset(8, 6)
 	title.BackgroundTransparency = 1
-	title.Text = "Vicious Hopper Main"
-	title.TextColor3 = Color3.fromRGB(245, 247, 250)
-	title.Font = Enum.Font.GothamBold
+	title.Text = "Hive Walker & Joiner (Gen " .. tostring(self.Generation) .. ")"
+	title.TextColor3 = Color3.fromRGB(240, 244, 248)
 	title.TextSize = 14
+	title.Font = Enum.Font.GothamBold
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = frame
 
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(0, 84, 0, 24)
-	btn.Position = UDim2.new(1, -94, 0, 8)
-	btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
-	btn.Text = "ACTIVE"
-	btn.TextColor3 = Color3.new(1, 1, 1)
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 11
-	btn.Parent = frame
-	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+	local hiveLabel = Instance.new("TextLabel")
+	hiveLabel.Size = UDim2.new(1, -16, 0, 20)
+	hiveLabel.Position = UDim2.fromOffset(8, 34)
+	hiveLabel.BackgroundTransparency = 1
+	hiveLabel.Text = "Hive: None"
+	hiveLabel.TextColor3 = Color3.fromRGB(150, 220, 170)
+	hiveLabel.TextSize = 12
+	hiveLabel.Font = Enum.Font.Gotham
+	hiveLabel.TextXAlignment = Enum.TextXAlignment.Left
+	hiveLabel.Parent = frame
 
-	local statusLbl = Instance.new("TextLabel")
-	statusLbl.Size = UDim2.new(1, -20, 0, 18)
-	statusLbl.Position = UDim2.new(0, 10, 0, 35)
-	statusLbl.BackgroundTransparency = 1
-	statusLbl.Text = "Status: " .. state.status
-	statusLbl.TextColor3 = Color3.fromRGB(125, 205, 255)
-	statusLbl.Font = Enum.Font.GothamSemibold
-	statusLbl.TextSize = 12
-	statusLbl.TextXAlignment = Enum.TextXAlignment.Left
-	statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
-	statusLbl.Parent = frame
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -16, 0, 36)
+	statusLabel.Position = UDim2.fromOffset(8, 54)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "Status: " .. self.StatusText
+	statusLabel.TextColor3 = Color3.fromRGB(200, 206, 214)
+	statusLabel.TextSize = 12
+	statusLabel.Font = Enum.Font.Gotham
+	statusLabel.TextWrapped = true
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+	statusLabel.Parent = frame
 
-	local statsLbl = Instance.new("TextLabel")
-	statsLbl.Size = UDim2.new(1, -20, 0, 18)
-	statsLbl.Position = UDim2.new(0, 10, 0, 54)
-	statsLbl.BackgroundTransparency = 1
-	statsLbl.TextColor3 = Color3.fromRGB(180, 185, 195)
-	statsLbl.Font = Enum.Font.Code
-	statsLbl.TextSize = 11
-	statsLbl.TextXAlignment = Enum.TextXAlignment.Left
-	statsLbl.TextTruncate = Enum.TextTruncate.AtEnd
-	statsLbl.Parent = frame
+	local function makeButton(text, xOffset, color)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.fromOffset(78, 28)
+		btn.Position = UDim2.fromOffset(xOffset, 124)
+		btn.BackgroundColor3 = color
+		btn.BorderSizePixel = 0
+		btn.Text = text
+		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.TextSize = 12
+		btn.Font = Enum.Font.GothamBold
+		btn.Parent = frame
 
-	local logLbl = Instance.new("TextLabel")
-	logLbl.Size = UDim2.new(1, -20, 1, -82)
-	logLbl.Position = UDim2.new(0, 10, 0, 76)
-	logLbl.BackgroundColor3 = Color3.fromRGB(14, 16, 20)
-	logLbl.BorderSizePixel = 0
-	logLbl.Text = ""
-	logLbl.TextColor3 = Color3.fromRGB(215, 220, 230)
-	logLbl.Font = Enum.Font.Code
-	logLbl.TextSize = 11
-	logLbl.TextXAlignment = Enum.TextXAlignment.Left
-	logLbl.TextYAlignment = Enum.TextYAlignment.Top
-	logLbl.TextWrapped = true
-	logLbl.Parent = frame
-	Instance.new("UICorner", logLbl).CornerRadius = UDim.new(0, 6)
-
-	btn.MouseButton1Click:Connect(function()
-		state.enabled = not state.enabled
-		if state.enabled then
-			btn.Text = "ACTIVE"
-			btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
-			setStatus("Resumed")
-			logMsg("Main loop enabled.")
-		else
-			btn.Text = "PAUSED"
-			btn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
-			setStatus("Paused")
-			logMsg("Main loop paused.")
-		end
-	end)
-
-	gui.Status = statusLbl
-	gui.Stats = statsLbl
-	gui.Log = logLbl
-	updateStats()
-end
-
-buildGui()
-logMsg("Topic: " .. TOPIC .. " | Job: " .. string.sub(tostring(game.JobId), 1, 8))
-
-local function httpGet(url)
-	if Request then
-		local ok, res = pcall(Request, {
-			Url = url,
-			Method = "GET",
-			Headers = { ["X-BubbleHop-Client"] = CONFIG.ClientKey }
-		})
-		if not ok or type(res) ~= "table" then
-			return false, tostring(res)
-		end
-		if res.StatusCode and (res.StatusCode < 200 or res.StatusCode >= 300) then
-			return false, "HTTP " .. tostring(res.StatusCode)
-		end
-		return true, tostring(res.Body or "")
+		local btnCorner = Instance.new("UICorner")
+		btnCorner.CornerRadius = UDim.new(0, 6)
+		btnCorner.Parent = btn
+		return btn
 	end
 
-	local ok, body = pcall(function()
-		return game:HttpGet(url)
-	end)
-	return ok, tostring(body or "")
-end
+	local claimBtn = makeButton("Claim", 8, Color3.fromRGB(46, 125, 50))
+	local toggleBtn = makeButton("Pause", 96, Color3.fromRGB(65, 90, 140))
+	local rejoinBtn = makeButton("Rejoin", 184, Color3.fromRGB(160, 65, 65))
 
-local function httpPost(url, payload)
-	local body = HttpService:JSONEncode(payload)
-	if Request then
-		pcall(Request, {
-			Url = url,
-			Method = "POST",
-			Headers = {
-				["Content-Type"] = "text/plain",
-				["X-BubbleHop-Client"] = CONFIG.ClientKey
-			},
-			Body = body
-		})
-	else
-		pcall(function()
-			HttpService:PostAsync(url, body, Enum.HttpContentType.ApplicationJson)
+	claimBtn.MouseButton1Click:Connect(function()
+		task.spawn(function()
+			self:ClaimHive(self.Generation)
 		end)
-	end
-end
-
-local function getCharacter()
-	local char = Player.Character or Player.CharacterAdded:Wait()
-	return char, char:WaitForChild("Humanoid"), char:WaitForChild("HumanoidRootPart")
-end
-
-getCharacter()
-
-local function pathfindGroundTo(targetPos)
-	if not state.enabled or not targetPos then return end
-	local _, hum, root = getCharacter()
-	if (root.Position - targetPos).Magnitude < 5 then
-		hum:MoveTo(targetPos)
-		return
-	end
-
-	local path = PathfindingService:CreatePath({
-		AgentRadius = 2.5,
-		AgentHeight = 5.5,
-		AgentCanJump = true,
-		AgentCanClimb = true
-	})
-
-	local ok = pcall(function()
-		path:ComputeAsync(root.Position, targetPos)
 	end)
 
-	if ok and path.Status == Enum.PathStatus.Success then
-		local waypoints = path:GetWaypoints()
-		for i = 2, #waypoints do
-			if not state.enabled then break end
-			local wp = waypoints[i]
-			if wp.Action == Enum.PathWaypointAction.Jump then
-				hum.Jump = true
-			end
-			hum:MoveTo(wp.Position)
-			local reached = hum.MoveToFinished:Wait(2.5)
-			if not reached then
-				hum:MoveTo(wp.Position)
-				hum.MoveToFinished:Wait(1.2)
-			end
+	toggleBtn.MouseButton1Click:Connect(function()
+		State.Running = not State.Running
+		toggleBtn.Text = State.Running and "Pause" or "Resume"
+		self:SetStatus(State.Running and "Resumed" or "Paused")
+	end)
+
+	rejoinBtn.MouseButton1Click:Connect(function()
+		task.spawn(function()
+			self:JoinServer(self.Config.DefaultPlaceId)
+		end)
+	end)
+
+	self.UI = {
+		Gui = screenGui,
+		HiveLabel = hiveLabel,
+		StatusLabel = statusLabel,
+		ToggleButton = toggleBtn,
+	}
+end
+
+function App:GetReloadPayload()
+	if getgenv().HiveBotSource and type(getgenv().HiveBotSource) == "string" then
+		return getgenv().HiveBotSource
+	end
+	if getgenv().HiveBotReloadUrl and type(getgenv().HiveBotReloadUrl) == "string" then
+		return [[
+			task.wait(1)
+			loadstring(game:HttpGet(]] .. string.format("%q", getgenv().HiveBotReloadUrl) .. [[))()
+		]]
+	end
+	return nil
+end
+
+function App:QueueBeforeTeleport()
+	if State.QueuedForTeleport or not queueTeleport then
+		return false
+	end
+	local payload = self:GetReloadPayload()
+	if not payload then
+		self:SetStatus("No HiveBotSource or HiveBotReloadUrl set for rejoin")
+		return false
+	end
+	local ok = pcall(queueTeleport, payload)
+	if ok then
+		State.QueuedForTeleport = true
+	end
+	return ok
+end
+
+function App:JoinServer(placeId, jobId)
+	local targetPlaceId = placeId or self.Config.DefaultPlaceId or game.PlaceId
+	self:SetStatus("Preparing server join...")
+	self:QueueBeforeTeleport()
+
+	local ok, err = pcall(function()
+		if jobId and jobId ~= "" then
+			TeleportService:TeleportToPlaceInstance(targetPlaceId, jobId, Player)
+		else
+			TeleportService:Teleport(targetPlaceId, Player)
 		end
-	else
-		hum:MoveTo(targetPos)
-		hum.MoveToFinished:Wait(2)
+	end)
+
+	if not ok then
+		State.QueuedForTeleport = false
+		self:SetStatus("Teleport failed: " .. tostring(err))
 	end
 end
 
-local function getFieldPosition(fieldName)
-	if type(fieldName) ~= "string" then return nil end
-	local zones = Workspace:FindFirstChild("FlowerZones")
-	if zones then
-		local zone = zones:FindFirstChild(fieldName)
-		if zone and zone:IsA("BasePart") then
-			return zone.Position + Vector3.new(0, 2, 0)
+function App:WaitGameData(gen)
+	local deadline = os.clock() + 30
+	while os.clock() < deadline and self:IsRunning(gen) do
+		local hasCore = Player:FindFirstChild("CoreStats") or Player:FindFirstChild("Stats")
+		local hasHoneycomb = Player:FindFirstChild("Honeycomb")
+		if workspace:FindFirstChild("HivePlatforms") and (hasCore or hasHoneycomb) then
+			return true
+		end
+		task.wait(0.25)
+	end
+	return workspace:FindFirstChild("HivePlatforms") ~= nil
+end
+
+function App:OwnHive()
+	local platformsFolder = workspace:FindFirstChild("HivePlatforms")
+	if not platformsFolder then
+		return nil
+	end
+	for _, platContainer in ipairs(platformsFolder:GetChildren()) do
+		local playerRef = platContainer:FindFirstChild("PlayerRef")
+		if playerRef and playerRef:IsA("ObjectValue") and playerRef.Value == Player then
+			return platContainer
 		end
 	end
 	return nil
 end
 
-local function findViciousInServer()
-	local monsters = Workspace:FindFirstChild("Monsters")
-	if monsters then
-		for _, mob in ipairs(monsters:GetChildren()) do
-			if string.find(mob.Name, "Vicious Bee", 1, true) then
-				local hrp = mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChildWhichIsA("BasePart")
-				if hrp then
-					return hrp.Position, true
-				end
-			end
+function App:GetSlotTargetPosition(platContainer)
+	local platform = platContainer:FindFirstChild("Platform")
+	if platform and platform:IsA("BasePart") then
+		return platform.Position + Vector3.new(0, 2, 0)
+	end
+	local hiveRef = platContainer:FindFirstChild("Hive")
+	local hiveModel = hiveRef and hiveRef:IsA("ObjectValue") and hiveRef.Value or platContainer:FindFirstChild("Hive")
+	if hiveModel and hiveModel:IsA("Model") then
+		local primary = hiveModel.PrimaryPart or hiveModel:FindFirstChildWhichIsA("BasePart", true)
+		if primary then
+			return primary.Position + Vector3.new(0, 2, 0)
 		end
 	end
-
-	local particles = Workspace:FindFirstChild("Particles")
-	local thorns = particles and particles:FindFirstChild("WTs")
-	if thorns then
-		for _, obj in ipairs(thorns:GetChildren()) do
-			if obj.Name == "WaitingThorn" and obj:IsA("BasePart") then
-				return obj.Position, false
-			end
-		end
-	end
-
-	return nil, false
+	return nil
 end
 
-local function fightViciousOnGround(reportedField)
-	logMsg("Vicious target found. Pathfinding on ground...")
-	local walkedToField = false
-
-	while state.enabled do
-		local pos, spawned = findViciousInServer()
-		if not pos then
-			if not walkedToField and reportedField then
-				local fPos = getFieldPosition(reportedField)
-				if fPos then
-					setStatus("Pathfinding to " .. reportedField)
-					pathfindGroundTo(fPos)
-					walkedToField = true
-					task.wait(0.5)
-					continue
-				end
-			end
-			logMsg("No Vicious target left in server.")
-			break
-		end
-
-		if not spawned then
-			setStatus("Walking to WaitingThorn")
-			pathfindGroundTo(pos)
-			task.wait(0.4)
-		else
-			setStatus("Pathfinding & orbiting Vicious")
-			local angle = os.clock() * 2.1
-			local orbitTarget = pos + Vector3.new(
-				math.cos(angle) * CONFIG.OrbitRadius,
-				0,
-				math.sin(angle) * CONFIG.OrbitRadius
-			)
-			pathfindGroundTo(orbitTarget)
-		end
-
-		local collectibles = Workspace:FindFirstChild("Collectibles")
-		if collectibles then
-			for _, token in ipairs(collectibles:GetChildren()) do
-				if not state.enabled then break end
-				if token:IsA("BasePart") and token.Transparency < 0.5 then
-					local _, _, root = getCharacter()
-					if (token.Position - root.Position).Magnitude < 28 then
-						pathfindGroundTo(token.Position)
-					end
-				end
-			end
-		end
-
-		task.wait(0.15)
-	end
-end
-
-local function pollRelay()
-	state.polls += 1
-	updateStats()
-
-	local sinceParam = state.cursor and HttpService:UrlEncode(state.cursor) or CONFIG.SinceWindow
-	local url = string.format("%s/%s/json?poll=1&since=%s", CONFIG.Relay, TOPIC, sinceParam)
-	local ok, body = httpGet(url)
-	if not ok then
-		logMsg("Poll failed: " .. body, true)
-		return
+function App:WalkToPosition(goalPos, gen)
+	local char = Player.Character or Player.CharacterAdded:Wait()
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not hrp then
+		return false
 	end
 
-	local now = os.time()
-	for line in string.gmatch(body, "[^\r\n]+") do
-		local dOk, env = pcall(function()
-			return HttpService:JSONDecode(line)
-		end)
-		if dOk and type(env) == "table" and type(env.message) == "string" then
-			if type(env.id) == "string" then
-				state.cursor = env.id
-			end
-			local mOk, msg = pcall(function()
-				return HttpService:JSONDecode(env.message)
-			end)
-			if mOk and type(msg) == "table" and type(msg.job) == "string" and #msg.job >= 10 then
-				if msg.t == "vic" then
-					local key = msg.job .. ":" .. tostring(msg.field or "")
-					state.goneKeys[key] = nil
-					if not state.takenJobs[msg.job] then
-						state.candidates[msg.job] = {
-							job = msg.job,
-							field = tostring(msg.field or "Unknown"),
-							lvl = tonumber(msg.lvl) or 0,
-							seenAt = now
-						}
-					end
-				elseif msg.t == "gone" then
-					local key = msg.job .. ":" .. tostring(msg.field or "")
-					state.goneKeys[key] = now
-					if state.candidates[msg.job] and state.candidates[msg.job].field == tostring(msg.field or "") then
-						state.candidates[msg.job] = nil
-					end
-				elseif msg.t == "take" then
-					state.takenJobs[msg.job] = now
-					state.candidates[msg.job] = nil
-				end
-			end
-		end
-	end
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2.5,
+		AgentHeight = 5,
+		AgentCanJump = true,
+	})
 
-	for jobId, cand in pairs(state.candidates) do
-		if now - cand.seenAt > CONFIG.MaxFindingAge or state.takenJobs[jobId] then
-			state.candidates[jobId] = nil
-		end
-	end
-	for jobId, at in pairs(state.takenJobs) do
-		if now - at > 600 then
-			state.takenJobs[jobId] = nil
-		end
-	end
-	for k, at in pairs(state.goneKeys) do
-		if now - at > 120 then
-			state.goneKeys[k] = nil
-		end
-	end
-end
-
-local function pickCandidate()
-	local best = nil
-	for jobId, cand in pairs(state.candidates) do
-		local key = jobId .. ":" .. cand.field
-		if jobId ~= game.JobId and not state.takenJobs[jobId] and not state.goneKeys[key] then
-			if not best or cand.seenAt > best.seenAt then
-				best = cand
-			end
-		end
-	end
-	return best
-end
-
-local function queueSelfForHop()
-	if not Queue then
-		logMsg("No queue_on_teleport found; put script in autoexec to persist.", true)
-		return
-	end
-
-	local selfCode
-	pcall(function()
-		if debug and debug.info then
-			local src = debug.info(1, "s")
-			if type(src) == "string" and src:sub(1, 1) == "@" and readfile and isfile then
-				local path = src:sub(2)
-				if isfile(path) then
-					selfCode = readfile(path)
-				end
-			end
-		end
+	local computed = pcall(function()
+		path:ComputeAsync(hrp.Position, goalPos)
 	end)
 
-	if not selfCode and getscriptbytecode and decompile then
-		pcall(function()
-			local fn = (getfenv and getfenv(1) and getfenv(1).script)
-			if fn then
-				selfCode = decompile(fn)
+	if computed and path.Status == Enum.PathStatus.Success then
+		local waypoints = path:GetWaypoints()
+		for _, wp in ipairs(waypoints) do
+			if not self:IsRunning(gen) then
+				return false
 			end
-		end)
+			if wp.Action == Enum.PathWaypointAction.Jump then
+				humanoid.Jump = true
+			end
+			humanoid:MoveTo(wp.Position)
+
+			local reached = false
+			local conn
+			conn = humanoid.MoveToFinished:Connect(function(ok)
+				reached = ok
+				if conn then
+					conn:Disconnect()
+				end
+			end)
+
+			local t0 = os.clock()
+			while not reached and (os.clock() - t0) < self.Config.WaypointTimeout and self:IsRunning(gen) do
+				if (hrp.Position - wp.Position).Magnitude <= self.Config.ArrivalDistance then
+					reached = true
+					break
+				end
+				task.wait(0.05)
+			end
+			if conn then
+				conn:Disconnect()
+			end
+		end
+	else
+		-- Fallback direct walk (no CFrame teleport)
+		humanoid:MoveTo(goalPos)
+		local t0 = os.clock()
+		while (os.clock() - t0) < self.Config.WaypointTimeout and self:IsRunning(gen) do
+			if (hrp.Position - goalPos).Magnitude <= self.Config.ArrivalDistance then
+				break
+			end
+			task.wait(0.1)
+		end
 	end
 
-	if type(selfCode) == "string" and #selfCode > 200 then
+	return (hrp.Position - goalPos).Magnitude <= (self.Config.ArrivalDistance + 3)
+end
+
+function App:FireClaimRemote(hiveId)
+	if not Remotes then
+		return false
+	end
+	local claimRemote = Remotes:FindFirstChild("ClaimHive", true)
+	if claimRemote and claimRemote:IsA("RemoteEvent") then
+		claimRemote:FireServer(hiveId)
+		return true
+	end
+	if claimRemote and claimRemote:IsA("RemoteFunction") then
 		pcall(function()
-			Queue([[
-				if getgenv then
-					getgenv().__VIC_BH_MAIN_LOADED = false
-				end
-				if not game:IsLoaded() then
-					game.Loaded:Wait()
-				end
-				task.wait(1.5)
-			]] .. "\n" .. selfCode)
+			claimRemote:InvokeServer(hiveId)
 		end)
-	else
-		pcall(function()
-			Queue([[
-				if getgenv then
-					getgenv().__VIC_BH_MAIN_LOADED = false
+		return true
+	end
+	return false
+end
+
+function App:ClaimHive(gen)
+	gen = gen or self.Generation
+	if self:OwnHive() then
+		self:SetStatus("Already owns a hive")
+		return true
+	end
+
+	local platformsFolder = workspace:FindFirstChild("HivePlatforms")
+	if not platformsFolder then
+		self:SetStatus("HivePlatforms not found")
+		return false
+	end
+
+	for attempt = 1, self.Config.ClaimRetries do
+		if not self:IsRunning(gen) then
+			return false
+		end
+		if self:OwnHive() then
+			self:SetStatus("Hive claimed")
+			return true
+		end
+
+		for _, platContainer in ipairs(platformsFolder:GetChildren()) do
+			if not self:IsRunning(gen) then
+				return false
+			end
+
+			local owner = platContainer:FindFirstChild("PlayerRef")
+			local hiveRef = platContainer:FindFirstChild("Hive")
+			local hiveModel = hiveRef and hiveRef:IsA("ObjectValue") and hiveRef.Value or platContainer:FindFirstChild("Hive")
+			local hiveId = hiveModel and hiveModel:FindFirstChild("HiveID")
+			local goalPos = self:GetSlotTargetPosition(platContainer)
+
+			if owner and owner:IsA("ObjectValue") and owner.Value == nil and goalPos and hiveId then
+				self:SetStatus("Walking to hive #" .. tostring(hiveId.Value) .. "...")
+				self:WalkToPosition(goalPos, gen)
+
+				for _ = 1, 3 do
+					if not self:IsRunning(gen) then
+						return false
+					end
+					self:FireClaimRemote(hiveId.Value)
+					task.wait(self.Config.ClaimRetryDelay)
+					if self:OwnHive() then
+						self:SetStatus("Claimed hive #" .. tostring(hiveId.Value))
+						return true
+					end
 				end
-			]])
-		end)
-		logMsg("Note: save script to autoexec if it does not auto-run after hop.", true)
+			end
+		end
+
+		task.wait(0.4)
+	end
+
+	self:SetStatus("Could not claim a hive")
+	return self:OwnHive() ~= nil
+end
+
+function App:MainLoop()
+	local gen = self.Generation
+	self:BuildUI()
+
+	if not self:WaitGameData(gen) then
+		self:SetStatus("Timed out waiting for game data")
+		return
+	end
+
+	self:SetStatus("Loaded; checking hive...")
+	self:ClaimHive(gen)
+
+	while self:IsRunning(gen) do
+		if not self:OwnHive() then
+			self:SetStatus("No hive owned; pathfinding to slot...")
+			self:ClaimHive(gen)
+		else
+			self:SetStatus("Active and holding hive")
+		end
+		task.wait(self.Config.LoopInterval)
 	end
 end
 
 task.spawn(function()
-	while true do
-		if state.enabled then
-			local pos = findViciousInServer()
-			if pos then
-				fightViciousOnGround(state.lastField)
-			else
-				setStatus("Polling " .. TOPIC)
-				pollRelay()
-				local cand = pickCandidate()
-				if cand then
-					state.takenJobs[cand.job] = os.time()
-					state.candidates[cand.job] = nil
-					state.lastJob = cand.job
-					state.lastField = cand.field
-					state.hops += 1
-					updateStats()
-
-					setStatus("Claiming & hopping to " .. cand.field)
-					logMsg("Hopping to " .. cand.field .. " (" .. string.sub(cand.job, 1, 8) .. ")")
-
-					httpPost(CONFIG.Relay .. "/" .. TOPIC, {
-						t = "take",
-						job = cand.job,
-						by = Player.Name
-					})
-
-					queueSelfForHop()
-					local tpOk, tpErr = pcall(function()
-						TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, cand.job, Player)
-					end)
-					if not tpOk then
-						logMsg("Teleport error: " .. tostring(tpErr), true)
-					end
-					task.wait(5)
-				end
-			end
-		end
-		task.wait(CONFIG.PollInterval)
-	end
+	App:MainLoop()
 end)
