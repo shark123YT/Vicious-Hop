@@ -1,35 +1,3 @@
-if getgenv and getgenv().__VIC_ALT_HOPPER_LOADED then
-    return
-end
-if getgenv then
-    getgenv().__VIC_ALT_HOPPER_LOADED = true
-end
-
-if not game:IsLoaded() then
-    game.Loaded:Wait()
-end
-
-local Players = game:GetService("Players")
-local HttpService = game:GetService("HttpService")
-local TeleportService = game:GetService("TeleportService")
-local CoreGui = game:GetService("CoreGui")
-local Workspace = game:GetService("Workspace")
-
-local Player = Players.LocalPlayer
-while not Player do
-    task.wait(0.2)
-    Player = Players.LocalPlayer
-end
-
-local CONFIG = {
-    Key = "bh_588365383_25d694b5723a498a9a214681",
-    RelayBaseUrl = "https://ntfy.sh",
-    PlaceId = game.PlaceId,
-    MaxReportAge = 180,
-    OrbitRadius = 18
-}
-
-local SCRIPT_SOURCE = [[
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -37,213 +5,194 @@ local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
 local CONFIG = {
-    Key = "bh_588365383_25d694b5723a498a9a214681",
-    RelayBaseUrl = "https://ntfy.sh",
+    RoomKey = "bh_588365383_25d694b5723a498a9a214681",
+    RelayUrl = "https://YOUR_RELAY_ENDPOINT_HERE", -- Must match Searcher RelayUrl
     PlaceId = game.PlaceId,
+    PollInterval = 6,
     MaxReportAge = 180,
     OrbitRadius = 18
 }
 
 local Player = Players.LocalPlayer
-local state = {
-    enabled = true,
-    status = "Starting...",
-    lastJobId = "None",
-    polls = 0,
-    hopAttempts = 0
-}
-
-local function getTopic(key)
+local function getRoomId(key)
     local h1, h2 = 5381, 52711
     for i = 1, #key do
         local b = string.byte(key, i)
         h1 = ((h1 * 33) + b) % 2147483647
         h2 = ((h2 * 31) + b) % 2147483647
     end
-    return string.format("vic_%x_%x", h1, h2)
+    return string.format("vic_room_%x_%x", h1, h2)
 end
 
-local TOPIC = getTopic(CONFIG.Key)
-local guiRefs = {}
+local ROOM_ID = getRoomId(CONFIG.RoomKey)
+local state = {
+    enabled = true,
+    status = "Idle",
+    polls = 0,
+    hops = 0,
+    lastJob = "None",
+    takenJobs = {},
+    backoffUntil = 0
+}
 
-local function logMsg(msg, isWarn)
-    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
-    if isWarn then
-        warn(line)
-    else
-        print(line)
-    end
+local gui = {}
 
-    if guiRefs.LogBox then
-        local prev = guiRefs.LogBox.Text
-        local combined = prev == "" and line or (prev .. "\n" .. line)
+local function logLine(text, isWarn)
+    local stamped = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(text))
+    if isWarn then warn(stamped) else print(stamped) end
+
+    if gui.Log then
+        local merged = gui.Log.Text == "" and stamped or (gui.Log.Text .. "\n" .. stamped)
         local lines = {}
-        for l in string.gmatch(combined, "[^\n]+") do
+        for l in string.gmatch(merged, "[^\n]+") do
             table.insert(lines, l)
         end
-        while #lines > 14 do
+        while #lines > 13 do
             table.remove(lines, 1)
         end
-        guiRefs.LogBox.Text = table.concat(lines, "\n")
+        gui.Log.Text = table.concat(lines, "\n")
     end
 end
 
 local function setStatus(text)
     state.status = text
-    if guiRefs.StatusLabel then
-        guiRefs.StatusLabel.Text = "Status: " .. text
+    if gui.Status then
+        gui.Status.Text = "Status: " .. text
     end
 end
 
-local function refreshStats()
-    if guiRefs.StatsLabel then
-        guiRefs.StatsLabel.Text = string.format(
-            "Topic: %s | Polls: %d | Hops: %d | Last Job: %s",
-            TOPIC,
+local function updateStats()
+    if gui.Stats then
+        gui.Stats.Text = string.format(
+            "Room: %s | Polls: %d | Hops: %d | Job: %s",
+            ROOM_ID,
             state.polls,
-            state.hopAttempts,
-            string.sub(tostring(state.lastJobId), 1, 12)
+            state.hops,
+            string.sub(tostring(state.lastJob), 1, 10)
         )
     end
 end
 
-local function createGui()
-    local parentGui
-    pcall(function()
-        parentGui = CoreGui
-    end)
-    if not parentGui or not pcall(function() return parentGui:FindFirstChildOfClass("Folder") end) then
-        parentGui = Player:WaitForChild("PlayerGui")
+local function buildGui()
+    local parent = CoreGui
+    if not pcall(function() return parent:FindFirstChildOfClass("Folder") end) then
+        parent = Player:WaitForChild("PlayerGui")
     end
+    local existing = parent:FindFirstChild("VicRoomMainGui")
+    if existing then existing:Destroy() end
 
-    local old = parentGui:FindFirstChild("VicAltHopGui")
-    if old then
-        old:Destroy()
-    end
-
-    local screenGui = Instance.new("ScreenGui")
-    screenGui.Name = "VicAltHopGui"
-    screenGui.ResetOnSpawn = false
-    screenGui.Parent = parentGui
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "VicRoomMainGui"
+    sg.ResetOnSpawn = false
+    sg.Parent = parent
 
     local frame = Instance.new("Frame")
-    frame.Size = UDim2.new(0, 360, 0, 230)
+    frame.Size = UDim2.new(0, 365, 0, 230)
     frame.Position = UDim2.new(0, 16, 0.5, -115)
-    frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+    frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
     frame.BorderSizePixel = 0
     frame.Active = true
     frame.Draggable = true
-    frame.Parent = screenGui
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 8)
-    corner.Parent = frame
+    frame.Parent = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -110, 0, 28)
+    title.Size = UDim2.new(1, -105, 0, 26)
     title.Position = UDim2.new(0, 10, 0, 6)
     title.BackgroundTransparency = 1
-    title.Text = "Vicious Alt Hopper"
+    title.Text = "Vicious Room Main"
     title.TextColor3 = Color3.fromRGB(245, 247, 250)
     title.Font = Enum.Font.GothamBold
     title.TextSize = 14
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = frame
 
-    local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Size = UDim2.new(0, 88, 0, 24)
-    toggleBtn.Position = UDim2.new(1, -98, 0, 8)
-    toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
-    toggleBtn.Text = "ACTIVE"
-    toggleBtn.TextColor3 = Color3.new(1, 1, 1)
-    toggleBtn.Font = Enum.Font.GothamBold
-    toggleBtn.TextSize = 11
-    toggleBtn.Parent = frame
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 84, 0, 24)
+    btn.Position = UDim2.new(1, -94, 0, 8)
+    btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+    btn.Text = "ACTIVE"
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Parent = frame
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
 
-    local tCorner = Instance.new("UICorner")
-    tCorner.CornerRadius = UDim.new(0, 6)
-    tCorner.Parent = toggleBtn
+    local statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(1, -20, 0, 18)
+    statusLbl.Position = UDim2.new(0, 10, 0, 35)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = "Status: " .. state.status
+    statusLbl.TextColor3 = Color3.fromRGB(125, 205, 255)
+    statusLbl.Font = Enum.Font.GothamSemibold
+    statusLbl.TextSize = 12
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    statusLbl.Parent = frame
 
-    local statusLabel = Instance.new("TextLabel")
-    statusLabel.Size = UDim2.new(1, -20, 0, 20)
-    statusLabel.Position = UDim2.new(0, 10, 0, 36)
-    statusLabel.BackgroundTransparency = 1
-    statusLabel.Text = "Status: " .. state.status
-    statusLabel.TextColor3 = Color3.fromRGB(130, 200, 255)
-    statusLabel.Font = Enum.Font.GothamSemibold
-    statusLabel.TextSize = 12
-    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-    statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-    statusLabel.Parent = frame
+    local statsLbl = Instance.new("TextLabel")
+    statsLbl.Size = UDim2.new(1, -20, 0, 18)
+    statsLbl.Position = UDim2.new(0, 10, 0, 54)
+    statsLbl.BackgroundTransparency = 1
+    statsLbl.TextColor3 = Color3.fromRGB(180, 185, 195)
+    statsLbl.Font = Enum.Font.Code
+    statsLbl.TextSize = 11
+    statsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statsLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    statsLbl.Parent = frame
 
-    local statsLabel = Instance.new("TextLabel")
-    statsLabel.Size = UDim2.new(1, -20, 0, 18)
-    statsLabel.Position = UDim2.new(0, 10, 0, 56)
-    statsLabel.BackgroundTransparency = 1
-    statsLabel.TextColor3 = Color3.fromRGB(180, 186, 198)
-    statsLabel.Font = Enum.Font.Code
-    statsLabel.TextSize = 11
-    statsLabel.TextXAlignment = Enum.TextXAlignment.Left
-    statsLabel.TextTruncate = Enum.TextTruncate.AtEnd
-    statsLabel.Parent = frame
+    local logLbl = Instance.new("TextLabel")
+    logLbl.Size = UDim2.new(1, -20, 1, -82)
+    logLbl.Position = UDim2.new(0, 10, 0, 76)
+    logLbl.BackgroundColor3 = Color3.fromRGB(14, 16, 20)
+    logLbl.BorderSizePixel = 0
+    logLbl.Text = ""
+    logLbl.TextColor3 = Color3.fromRGB(215, 220, 230)
+    logLbl.Font = Enum.Font.Code
+    logLbl.TextSize = 11
+    logLbl.TextXAlignment = Enum.TextXAlignment.Left
+    logLbl.TextYAlignment = Enum.TextYAlignment.Top
+    logLbl.TextWrapped = true
+    logLbl.Parent = frame
+    Instance.new("UICorner", logLbl).CornerRadius = UDim.new(0, 6)
 
-    local logBox = Instance.new("TextLabel")
-    logBox.Size = UDim2.new(1, -20, 1, -84)
-    logBox.Position = UDim2.new(0, 10, 0, 78)
-    logBox.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-    logBox.BorderSizePixel = 0
-    logBox.Text = ""
-    logBox.TextColor3 = Color3.fromRGB(215, 220, 230)
-    logBox.Font = Enum.Font.Code
-    logBox.TextSize = 11
-    logBox.TextXAlignment = Enum.TextXAlignment.Left
-    logBox.TextYAlignment = Enum.TextYAlignment.Top
-    logBox.TextWrapped = true
-    logBox.Parent = frame
-
-    local lCorner = Instance.new("UICorner")
-    lCorner.CornerRadius = UDim.new(0, 6)
-    lCorner.Parent = logBox
-
-    toggleBtn.MouseButton1Click:Connect(function()
+    btn.MouseButton1Click:Connect(function()
         state.enabled = not state.enabled
         if state.enabled then
-            toggleBtn.Text = "ACTIVE"
-            toggleBtn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+            btn.Text = "ACTIVE"
+            btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
             setStatus("Resumed")
-            logMsg("Loop enabled by user.")
+            logLine("Enabled by user.")
         else
-            toggleBtn.Text = "PAUSED"
-            toggleBtn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
+            btn.Text = "PAUSED"
+            btn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
             setStatus("Paused")
-            logMsg("Loop paused by user.")
+            logLine("Paused by user.")
         end
     end)
 
-    guiRefs.StatusLabel = statusLabel
-    guiRefs.StatsLabel = statsLabel
-    guiRefs.LogBox = logBox
-    refreshStats()
+    gui.Status = statusLbl
+    gui.Stats = statsLbl
+    gui.Log = logLbl
+    updateStats()
 end
 
-createGui()
-logMsg("Initialized topic: " .. TOPIC)
+buildGui()
+logLine("Listening on room: " .. ROOM_ID)
 
-local function getCharacter()
+local function getChar()
     local char = Player.Character or Player.CharacterAdded:Wait()
     return char, char:WaitForChild("Humanoid"), char:WaitForChild("HumanoidRootPart")
 end
 
-getCharacter()
-
-local function moveGroundTo(pos)
+local function moveGround(pos)
     if not state.enabled then return end
-    local _, hum, _ = getCharacter()
+    local _, hum, _ = getChar()
     hum:MoveTo(pos)
     hum.MoveToFinished:Wait(1.5)
 end
 
-local function findViciousTarget()
+local function findVicious()
     local monsters = Workspace:FindFirstChild("Monsters")
     if monsters then
         for _, mob in ipairs(monsters:GetChildren()) do
@@ -265,28 +214,24 @@ local function findViciousTarget()
     return nil, false
 end
 
-local function fightVicious()
-    logMsg("Vicious Bee detected in current server. Starting ground fight.")
+local function fightOnGround()
+    logLine("Vicious Bee present here. Starting ground combat.")
     while state.enabled do
-        local pos, spawned = findViciousTarget()
+        local pos, spawned = findVicious()
         if not pos then
-            logMsg("Vicious Bee gone or defeated.")
+            logLine("Vicious Bee cleared.")
             break
         end
 
         if not spawned then
-            setStatus("Walking to Vicious stinger")
-            moveGroundTo(pos)
+            setStatus("Walking to stinger")
+            moveGround(pos)
             task.wait(0.4)
         else
             setStatus("Orbiting Vicious Bee")
             local angle = os.clock() * 2.2
-            local orbitPos = pos + Vector3.new(
-                math.cos(angle) * CONFIG.OrbitRadius,
-                0,
-                math.sin(angle) * CONFIG.OrbitRadius
-            )
-            moveGroundTo(orbitPos)
+            local orbit = pos + Vector3.new(math.cos(angle) * CONFIG.OrbitRadius, 0, math.sin(angle) * CONFIG.OrbitRadius)
+            moveGround(orbit)
         end
 
         local collectibles = Workspace:FindFirstChild("Collectibles")
@@ -294,9 +239,9 @@ local function fightVicious()
             for _, token in ipairs(collectibles:GetChildren()) do
                 if not state.enabled then break end
                 if token:IsA("BasePart") and token.Transparency < 0.5 then
-                    local _, _, root = getCharacter()
+                    local _, _, root = getChar()
                     if (token.Position - root.Position).Magnitude < 30 then
-                        moveGroundTo(token.Position)
+                        moveGround(token.Position)
                     end
                 end
             end
@@ -306,40 +251,48 @@ local function fightVicious()
     end
 end
 
-local function parseServerReport(rawLine)
-    local ok, data = pcall(function()
-        return HttpService:JSONDecode(rawLine)
-    end)
-    if not ok or type(data) ~= "table" then return nil end
-
-    if type(data.message) == "string" then
-        local okInner, inner = pcall(function()
-            return HttpService:JSONDecode(data.message)
-        end)
-        if okInner and type(inner) == "table" then
-            data = inner
+local function postTake(jobId)
+    local endpoint = string.format("%s/%s", CONFIG.RelayUrl, ROOM_ID)
+    local body = HttpService:JSONEncode({
+        type = "take",
+        job = jobId,
+        ts = os.time()
+    })
+    pcall(function()
+        if syn and syn.request then
+            syn.request({ Url = endpoint, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+        elseif http and http.request then
+            http.request({ Url = endpoint, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+        elseif request then
+            request({ Url = endpoint, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+        else
+            HttpService:PostAsync(endpoint, body, Enum.HttpContentType.ApplicationJson)
         end
-    end
-
-    local jobId = data.jobId or data.job or data.serverId
-    local ts = tonumber(data.timestamp) or os.time()
-    if type(jobId) == "string" and #jobId >= 10 and (os.time() - ts) <= CONFIG.MaxReportAge then
-        return jobId
-    end
-    return nil
+    end)
 end
 
-local function pollRelayForServer()
-    state.polls += 1
-    refreshStats()
+local function pollRoom()
+    if os.clock() < state.backoffUntil then
+        setStatus("Backing off (" .. math.ceil(state.backoffUntil - os.clock()) .. "s)")
+        return nil
+    end
 
-    local url = string.format("%s/%s/json?poll=1&since=5m", CONFIG.RelayBaseUrl, TOPIC)
+    state.polls += 1
+    updateStats()
+
+    local url = string.format("%s/%s", CONFIG.RelayUrl, ROOM_ID)
     local ok, res = pcall(function()
         return game:HttpGet(url)
     end)
 
     if not ok then
-        logMsg("HttpGet failed: " .. tostring(res), true)
+        local errStr = tostring(res)
+        if string.find(errStr, "429") then
+            state.backoffUntil = os.clock() + 30
+            logLine("Relay rate-limited (429). Backing off 30s.", true)
+        else
+            logLine("Poll error: " .. errStr, true)
+        end
         return nil
     end
 
@@ -347,81 +300,69 @@ local function pollRelayForServer()
         return nil
     end
 
-    local latestJobId = nil
+    local takenSet = {}
+    local candidates = {}
+
     for line in string.gmatch(res, "[^\r\n]+") do
-        local jobId = parseServerReport(line)
-        if jobId and jobId ~= game.JobId then
-            latestJobId = jobId
+        local dOk, env = pcall(function()
+            return HttpService:JSONDecode(line)
+        end)
+        if dOk and type(env) == "table" then
+            if type(env.message) == "string" then
+                local iOk, inner = pcall(function() return HttpService:JSONDecode(env.message) end)
+                if iOk and type(inner) == "table" then env = inner end
+            end
+
+            if env.type == "take" and type(env.job) == "string" then
+                takenSet[env.job] = true
+            elseif env.type == "vic" and type(env.job) == "string" and #env.job >= 10 then
+                local age = os.time() - (tonumber(env.ts) or os.time())
+                if age <= CONFIG.MaxReportAge then
+                    table.insert(candidates, env)
+                end
+            end
         end
     end
 
-    return latestJobId
-end
-
-local function queueNextServerRun()
-    local queueFn = queue_on_teleport
-        or queueonteleport
-        or (syn and syn.queue_on_teleport)
-        or (fluxus and fluxus.queue_on_teleport)
-        or (krnl and krnl.queue_on_teleport)
-
-    if not queueFn then
-        logMsg("Warning: queue_on_teleport not found; put script in autoexec if it stops on hop.", true)
-        return
+    for i = #candidates, 1, -1 do
+        local c = candidates[i]
+        if c.job ~= game.JobId and not takenSet[c.job] and not state.takenJobs[c.job] then
+            return c.job
+        end
     end
 
-    local wrapped = [[
-        if getgenv then
-            getgenv().__VIC_ALT_HOPPER_LOADED = false
-        end
-        if not game:IsLoaded() then
-            game.Loaded:Wait()
-        end
-        task.wait(1.5)
-    ]] .. SCRIPT_SOURCE
-
-    local qOk, qErr = pcall(function()
-        queueFn(wrapped)
-    end)
-    if not qOk then
-        logMsg("Queue failed: " .. tostring(qErr), true)
-    end
+    return nil
 end
 
 task.spawn(function()
     while true do
         if state.enabled then
-            if findViciousTarget() then
-                fightVicious()
+            if findVicious() then
+                fightOnGround()
             else
-                setStatus("Polling alts on " .. TOPIC)
-                local targetJobId = pollRelayForServer()
-                if targetJobId then
-                    state.lastJobId = targetJobId
-                    state.hopAttempts += 1
-                    refreshStats()
-                    setStatus("Teleporting to " .. string.sub(targetJobId, 1, 8) .. "...")
-                    logMsg("Found alt server JobId: " .. targetJobId .. " -> Teleporting")
+                if os.clock() >= state.backoffUntil then
+                    setStatus("Polling room " .. ROOM_ID)
+                end
+                local jobId = pollRoom()
+                if jobId then
+                    state.takenJobs[jobId] = true
+                    state.lastJob = jobId
+                    state.hops += 1
+                    updateStats()
+                    setStatus("Claiming & hopping to " .. string.sub(jobId, 1, 8))
+                    logLine("Claiming Vicious server JobId: " .. jobId)
+                    postTake(jobId)
 
-                    queueNextServerRun()
                     local tpOk, tpErr = pcall(function()
-                        TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, targetJobId, Player)
+                        TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, jobId, Player)
                     end)
                     if not tpOk then
-                        logMsg("Teleport error: " .. tostring(tpErr), true)
+                        logLine("Teleport failed: " .. tostring(tpErr), true)
                     end
-                    task.wait(4)
+                    task.wait(5)
                 end
             end
         end
-        task.wait(15)
+        task.wait(CONFIG.PollInterval)
     end
 end)
-]]
-
-local loader, loadErr = loadstring(SCRIPT_SOURCE)
-if loader then
-    loader()
-else
-    warn("[VicAltHopper] Failed to compile script:", tostring(loadErr))
-end
