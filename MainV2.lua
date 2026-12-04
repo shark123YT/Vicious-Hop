@@ -5580,7 +5580,7 @@ function App:AtlasWalk(target, generation, serial, interrupt, walkingOnly)
 end
 
 -- Vicious combat needs flight even when ordinary farming movement is set to Walk.
-function App:MoveTo(position, generation, fly, speed, interrupt)
+function App:MoveTo(position, generation, fly, speed, interrupt, walkingOnly)
 	if not self:IsRunning(generation) or (interrupt and interrupt()) then
 		return false
 	end
@@ -5594,10 +5594,10 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 	if distance < 2 then
 		return true
 	end
-	local walkMode = not fly and self.Config.movement == "Walk"
+	local walkMode = not fly and (walkingOnly == true or self.Config.movement == "Walk")
 	local offset = position - root.Position
 	if walkMode and (Vector3.new(offset.X, 0, offset.Z).Magnitude >= 32 or math.abs(offset.Y) >= 7) then
-		if self:AtlasWalk(position, generation, serial, interrupt) then
+		if self:AtlasWalk(position, generation, serial, interrupt, walkingOnly) then
 			local left = root.Position - position
 			local arrived = Vector3.new(left.X, 0, left.Z).Magnitude <= 6 and math.abs(left.Y) < 10
 			if arrived or not self:IsRunning(generation) or self.MovementSerial ~= serial then
@@ -5607,16 +5607,12 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 		if not self:IsRunning(generation) or self.MovementSerial ~= serial or (interrupt and interrupt()) then
 			return false
 		end
-		-- No walking route worked, so fly the rest of the way.
-		self:Log("Walking route blocked; flying instead")
+		-- Walking failed: do not silently switch to AlignPosition/tween movement.
+		-- Leave the character on foot and let the caller retry or report the blocked route.
 		self.Stats.s.routeBlocked = (tonumber(self.Stats.s.routeBlocked) or 0) + 1
+		self:Log("Walking route blocked; no tween fallback")
 		self:CancelMovement()
-		serial = self.MovementSerial
-		character, humanoid, root = self:Character()
-		if not root then
-			return false
-		end
-		distance = (root.Position - position).Magnitude
+		return false
 	elseif walkMode then
 		humanoid:MoveTo(position)
 		local deadline = os.clock() + math.min(15, distance / math.max(16, humanoid.WalkSpeed) + 3)
@@ -5857,7 +5853,7 @@ function App:ClaimHive(generation)
 			local platform = hive:FindFirstChild("Platform")
 			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
 			if owner and not owner.Value and platform and id then
-				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, true) then
+				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, false, nil, nil, true) then
 					for _ = 1, 3 do
 						if not self:IsRunning(generation) then
 							return false
