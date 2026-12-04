@@ -4906,7 +4906,7 @@ function App:RejoinStuck(generation)
 	self:SetStatus("Stuck loading. Rejoining")
 	self:Log("Stuck on Bee Swarm's loading screen; rejoining " .. (tries == 0 and "this server" or "another server"))
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -4935,7 +4935,7 @@ function App:RejoinFailedStartup()
 	end
 	self:Write(path, { n = tries + 1, at = now })
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -8895,7 +8895,7 @@ function App:Hop(generation, destination, manual, hiveUnavailable)
 	end
 	self:Save()
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
 	elseif Environment.queue ~= false then
 		self:Log("Executor has no teleport queue. Put BubbleHop/readable_boot.lua in autoexec for reloads")
 	end
