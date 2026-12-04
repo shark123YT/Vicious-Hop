@@ -5592,6 +5592,10 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 		return true
 	end
 	-- Plain pathfinding only: no tweening, flying, teleporting or resetting.
+	if not self.WalkBuildLogged then
+		self.WalkBuildLogged = true
+		self:Log("Walk build active: movement uses PathfindingService only")
+	end
 	local PathfindingService = game:GetService("PathfindingService")
 	local function alive()
 		return self:IsRunning(generation)
@@ -5631,6 +5635,7 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 				end
 			end
 		else
+			self:Log("Pathfinding found no route to " .. tostring(position) .. "; walking straight at it")
 			humanoid:MoveTo(position)
 			task.wait(1)
 		end
