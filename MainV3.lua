@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.31-pepper-jump-safe"
+getgenv()._bhMainRelease = "2.15.32-vic-webhook-hazards"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.31-pepper-jump-safe",
+	Version = "2.15.32-vic-webhook-hazards",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6273,6 +6273,61 @@ function App:Webhook(payload)
 	return response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
 end
 
+-- Average Stingers per hour for the current farming session. Uses session totals, including
+-- delayed inventory reconciliation, divided by elapsed wall-clock time since the session began.
+function App:SessionStingersPerHour()
+	local session = self.Stats and self.Stats.s or {}
+	local started = tonumber(session.start) or os.time()
+	local elapsed = math.max(1, os.time() - started)
+	local total = math.max(0, tonumber(session.stingers) or 0)
+	return total * 3600 / elapsed
+end
+
+-- Immediate Discord notification for each confirmed Vicious defeat. `stingers` is nil when
+-- the game has not replicated the reward yet; ReconcileStingers sends a second message later.
+function App:SendViciousWebhook(level, gifted, stingers, late, note, fieldName)
+	if not discordWebhook(self.Config.hook) or self.Config.hook == "" then
+		return false
+	end
+	local session = self.Stats.s or {}
+	local average = self:SessionStingersPerHour()
+	local giftedText = type(gifted) == "boolean" and (gifted and "Yes" or "No") or tostring(gifted or "Unknown")
+	local stingerText
+	if type(stingers) == "number" and stingers > 0 then
+		stingerText = (late and "+%d (received late)" or "+%d received now"):format(stingers)
+	else
+		stingerText = "Pending — inventory has not updated yet"
+	end
+	local description = ("**%s** defeated a Vicious Bee."):format(Player.Name)
+	if note and note ~= "" then
+		description = description .. "\n" .. note
+	end
+	local embed = {
+		title = late and "🟢 Vicious Bee reward confirmed" or (gifted == true and "💜 Gifted Vicious Bee defeated" or "🐝 Vicious Bee defeated"),
+		description = description,
+		color = gifted == true and 0xB56AE8 or 0xE34B4B,
+		fields = {
+			{ name = "Level", value = tostring(level or "Unknown"), inline = true },
+			{ name = "Gifted", value = giftedText, inline = true },
+			{ name = "Field", value = tostring(fieldName or "Unknown"), inline = true },
+			{ name = "Stingers", value = stingerText, inline = true },
+			{ name = "Average Stingers / hour", value = ("%.1f"):format(average), inline = true },
+			{ name = "Session kills", value = tostring(tonumber(session.kills) or 0), inline = true },
+			{ name = "Session Stingers", value = tostring(tonumber(session.stingers) or 0), inline = true },
+		},
+		timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+		footer = { text = "BubbleHop • Vicious Bee tracker" },
+	}
+	local payload = { embeds = { embed }, allowed_mentions = { parse = {} } }
+	task.spawn(function()
+		local ok, sent = pcall(self.Webhook, self, payload)
+		if not ok or not sent then
+			pcall(self.Log, self, "Vicious kill webhook failed")
+		end
+	end)
+	return true
+end
+
 function App:RecordLoot(kind, before)
 	local items = self.Stats.s.loot[kind]
 	if type(items) ~= "table" then
@@ -6463,27 +6518,68 @@ end
 function App:ViciousSpikes()
 	local now = os.clock()
 	if now < (self.NextViciousSpikeScan or 0) then
-		return self.ViciousSpikeHazards
+		return self.ViciousSpikeHazards or {}
 	end
 	self.NextViciousSpikeScan = now + 0.05
 	local active = self.ViciousSpikePositions or {}
 	self.ViciousSpikePositions = active
 	local particles = workspace:FindFirstChild("Particles")
-	for _, part in ipairs(particles and particles:GetChildren() or {}) do
-		if part.Name == "WarningDisk" and part:IsA("BasePart") and math.abs(part.Size.X - 10) < 0.01 then
-			active[part] = { position = part.Position, radius = 8, expires = now + 2 }
+	if particles then
+		-- WarningDisk parts are sometimes nested below effect models, not direct children of Particles.
+		-- Track descendants as they appear so short-lived circles are captured without rescanning the
+		-- entire effects tree on every combat frame.
+		local tracker = self.ViciousWarningTracker
+		if not tracker or tracker.folder ~= particles then
+			tracker = { folder = particles, disks = {} }
+			self.ViciousWarningTracker = tracker
+			local function consider(instance)
+				if instance and instance:IsA("BasePart") and instance.Name == "WarningDisk" then
+					tracker.disks[instance] = true
+				end
+			end
+			for _, descendant in ipairs(particles:GetDescendants()) do
+				consider(descendant)
+			end
+			self:Connect(particles.DescendantAdded, function(descendant)
+				consider(descendant)
+				task.defer(function()
+					if descendant.Parent then
+						consider(descendant)
+					end
+				end)
+			end)
+			self:Connect(particles.DescendantRemoving, function(descendant)
+				tracker.disks[descendant] = nil
+			end)
+		end
+		for part in pairs(tracker.disks) do
+			if part.Parent and part.Name == "WarningDisk" then
+				local diameter = math.max(part.Size.X, part.Size.Z)
+				-- Vicious warning circles are small; ignore the much larger Coconut Crab disks.
+				if diameter >= 3 and diameter <= 30 then
+					active[part] = {
+						position = part.Position,
+						radius = diameter * 0.5 + 3,
+						expires = now + 2,
+					}
+				else
+					active[part] = nil
+				end
+			else
+				tracker.disks[part] = nil
+			end
 		end
 	end
-	local spikes = {}
+	local hazards = {}
 	for part, warning in pairs(active) do
 		if now < warning.expires then
-			spikes[#spikes + 1] = warning
+			hazards[#hazards + 1] = warning
 		else
 			active[part] = nil
 		end
 	end
-	self.ViciousSpikeHazards = spikes
-	return spikes
+	self.ViciousSpikeHazards = hazards
+	return hazards
 end
 
 local VICIOUS_COMBAT_ICONS = { ["1442700745"] = true, ["1629649299"] = true }
@@ -6654,6 +6750,7 @@ local STINGER_LATE_SECONDS = 1800 -- Stingers the inventory shows this long afte
 -- remembers the current count. Called before each Vicious fight and from the scheduler every few seconds.
 function App:ReconcileStingers()
 	local stats = self.Stats
+	local saveAfterReconcile = false
 	-- From the server every 30 s (see App:Inventory); the cached count in between.
 	local fresh = os.clock() >= (self.NextFreshStingers or 0)
 	if fresh then
@@ -6677,8 +6774,21 @@ function App:ReconcileStingers()
 			stats.stingerLateUntil = nil
 		end
 		self:Log(("+%d Stingers from an earlier Vicious kill arrived late"):format(late))
+		local pending = type(stats.pendingVicWebhook) == "table" and stats.pendingVicWebhook or {}
+		if #pending > 0 then
+			local record = table.remove(pending, 1)
+			stats.pendingVicWebhook = pending
+			local note = #pending > 0
+				and ("Late inventory update matched one of " .. tostring(#pending + 1) .. " pending Vicious rewards; exact kill attribution may be ambiguous.")
+				or "The game updated the Stinger inventory after the kill."
+			self:SendViciousWebhook(record.level, record.gifted, late, true, note, record.field)
+			saveAfterReconcile = true
+		end
 	end
 	stats.stingerSeen = count
+	if saveAfterReconcile then
+		self:Save()
+	end
 end
 
 function App:FightVicious(monster, field, level, gifted, generation, thorn)
@@ -6838,6 +6948,16 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	-- Where a kill's time went (the dashboard's per-kill line, see App:TakeFight): getting there, the fight, the Stinger wait.
 	self.ViciousStages = { at = os.clock(), walk = started - walkStarted, fight = defeatedAt - started, reward = os.clock() - defeatedAt }
 	self:SetStatus(gained > 0 and "Vic killed (+" .. gained .. " stingers)" or "Vic killed (stingers not shown by the game yet)")
+	if gained <= 0 and discordWebhook(self.Config.hook) and self.Config.hook ~= "" then
+		self.Stats.pendingVicWebhook = type(self.Stats.pendingVicWebhook) == "table" and self.Stats.pendingVicWebhook or {}
+		table.insert(self.Stats.pendingVicWebhook, {
+			level = level,
+			gifted = gifted == true,
+			field = field.Name,
+			at = os.time(),
+			session = self.Stats.s.id,
+		})
+	end
 	self:Event("vic", (gifted and "Gifted " or "") .. "Vicious Bee defeated", {
 		Level = level,
 		Gifted = gifted,
@@ -6845,6 +6965,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		Stingers = gained > 0 and gained or "arriving late",
 		["Session kills"] = self.Stats.s.kills,
 	})
+	self:SendViciousWebhook(level, gifted, gained > 0 and gained or nil, false, nil, field.Name)
 	return true
 end
 
