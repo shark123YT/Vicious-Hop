@@ -94,7 +94,7 @@ function App:BuildUI()
 	title.Size = UDim2.new(1, -16, 0, 26)
 	title.Position = UDim2.fromOffset(8, 6)
 	title.BackgroundTransparency = 1
-	title.Text = "Main Tracker & Vicious Killer"
+	title.Text = "Advanced Pathfinding & Vicious Killer"
 	title.TextColor3 = Color3.fromRGB(240, 244, 248)
 	title.TextSize = 14
 	title.Font = Enum.Font.GothamBold
@@ -229,6 +229,7 @@ function App:GetSlotTargetPosition(platContainer)
 	return nil
 end
 
+-- Robust Pathfinding with anti-stuck, jump logic, and waypoint iteration
 function App:WalkToPosition(goalPos, gen)
 	local char = Player.Character or Player.CharacterAdded:Wait()
 	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
@@ -238,9 +239,10 @@ function App:WalkToPosition(goalPos, gen)
 	end
 
 	local path = PathfindingService:CreatePath({
-		AgentRadius = 2.5,
+		AgentRadius = 2.0,
 		AgentHeight = 5,
 		AgentCanJump = true,
+		WaypointSpacing = 4,
 	})
 
 	local computed = pcall(function()
@@ -249,48 +251,59 @@ function App:WalkToPosition(goalPos, gen)
 
 	if computed and path.Status == Enum.PathStatus.Success then
 		local waypoints = path:GetWaypoints()
-		for _, wp in ipairs(waypoints) do
+		for index, wp in ipairs(waypoints) do
 			if not self:IsRunning(gen) then
 				return false
 			end
+
 			if wp.Action == Enum.PathWaypointAction.Jump then
 				humanoid.Jump = true
 			end
+
 			humanoid:MoveTo(wp.Position)
 
 			local reached = false
-			local conn
-			conn = humanoid.MoveToFinished:Connect(function(ok)
-				reached = ok
-				if conn then
-					conn:Disconnect()
+			local connection
+			connection = humanoid.MoveToFinished:Connect(function(success)
+				reached = true
+				if connection then
+					connection:Disconnect()
 				end
 			end)
 
-			local t0 = os.clock()
-			while not reached and (os.clock() - t0) < self.Config.WaypointTimeout and self:IsRunning(gen) do
+			local startTime = os.clock()
+			while not reached and (os.clock() - startTime) < self.Config.WaypointTimeout and self:IsRunning(gen) do
 				if (hrp.Position - wp.Position).Magnitude <= self.Config.ArrivalDistance then
 					reached = true
 					break
 				end
+				-- Anti-stuck check: if stuck vertically or horizontally, force a jump
+				if humanoid.MoveDirection.Magnitude > 0 and hrp.Velocity.Magnitude < 2 then
+					humanoid.Jump = true
+				end
 				task.wait(0.05)
 			end
-			if conn then
-				conn:Disconnect()
+
+			if connection then
+				connection:Disconnect()
 			end
 		end
 	else
+		-- Fallback direct movement with anti-stuck jumping
 		humanoid:MoveTo(goalPos)
-		local t0 = os.clock()
-		while (os.clock() - t0) < self.Config.WaypointTimeout and self:IsRunning(gen) do
+		local startTime = os.clock()
+		while (os.clock() - startTime) < self.Config.WaypointTimeout and self:IsRunning(gen) do
 			if (hrp.Position - goalPos).Magnitude <= self.Config.ArrivalDistance then
 				break
+			end
+			if hrp.Velocity.Magnitude < 2 then
+				humanoid.Jump = true
 			end
 			task.wait(0.1)
 		end
 	end
 
-	return (hrp.Position - goalPos).Magnitude <= (self.Config.ArrivalDistance + 3)
+	return (hrp.Position - goalPos).Magnitude <= (self.Config.ArrivalDistance + 5)
 end
 
 function App:FireClaimRemote(hiveId)
@@ -346,7 +359,7 @@ function App:ClaimHive(gen)
 			local goalPos = self:GetSlotTargetPosition(platContainer)
 
 			if owner and owner:IsA("ObjectValue") and owner.Value == nil and goalPos and hiveId then
-				self:SetStatus("Walking to hive slot...")
+				self:SetStatus("Pathfinding to hive slot...")
 				self:WalkToPosition(goalPos, gen)
 
 				for _ = 1, 3 do
@@ -384,22 +397,21 @@ function App:GetViciousBee()
 	return nil
 end
 
+-- Advanced pathfinding movement toward the Vicious Bee instead of instant CFrame snapping
 function App:AttackViciousBee(vicious)
-	local char = Player.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	local vicHrp = vicious:FindFirstChild("HumanoidRootPart") or vicious:FindFirstChildWhichIsA("BasePart")
-	if hrp and vicHrp then
-		self:SetStatus("Attacking Vicious Bee...")
-		while vicious and vicious.Parent and self:IsRunning() do
-			local humanoid = vicious:FindFirstChildOfClass("Humanoid")
-			if not humanoid or humanoid.Health <= 0 then break end
-			pcall(function()
-				hrp.CFrame = vicHrp.CFrame + Vector3.new(0, 3, 0)
-			end)
-			task.wait(0.2)
+	self:SetStatus("Navigating to Vicious Bee...")
+	while vicious and vicious.Parent and self:IsRunning() do
+		local humanoid = vicious:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.Health <= 0 then break end
+
+		local vicHrp = vicious:FindFirstChild("HumanoidRootPart") or vicious:FindFirstChildWhichIsA("BasePart")
+		if vicHrp then
+			-- Walk using pathfinding towards the target position
+			self:WalkToPosition(vicHrp.Position + Vector3.new(0, 2, 0), self.Generation)
 		end
-		self:SetStatus("Vicious Bee defeated!")
+		task.wait(0.5)
 	end
+	self:SetStatus("Vicious Bee defeated!")
 end
 
 function App:GetTopic(room)
@@ -462,7 +474,7 @@ function App:MainLoop()
 	self:ClaimHive(gen)
 
 	while self:IsRunning(gen) do
-		-- STRICT LOCK: If a Vicious Bee exists in the current server, lock down and do NOT poll or teleport.
+		-- Strict lock: If a Vicious Bee exists in the current server, pathfind and defeat it without polling/teleporting
 		local vicious = self:GetViciousBee()
 		if vicious then
 			self:SetStatus("Vicious Bee active! Locking focus to defeat it...")
@@ -472,7 +484,7 @@ function App:MainLoop()
 			end
 			self:SetStatus("Vicious Bee defeated! Resuming scanning...")
 		else
-			-- Only poll and check for alt findings if there is NO active Vicious Bee right now
+			-- Only check alt findings if no Vicious Bee is present
 			self:SetStatus("Checking alt signals from relay...")
 			local targetJob = self:PollAltFindings()
 			if targetJob then
