@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.45-sprout-loot-collect-first"
+getgenv()._bhMainRelease = "2.15.46-star-finish-reward-settle"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1246,6 +1246,7 @@ local Defaults = {
 	priorityspr = 6,
 	prioritywnd = 4,
 	starpriority = false, -- legacy setting; per-target star buttons replace the old global switch
+	starFinishViciousFight = true, -- starred targets interrupt before combat, but let an active Vicious fight finish
 	vicHealthCheck = true, -- after joining a reported Vicious server, reject a bee at/below the configured health percentage
 	vicMinHealthPercent = 50,
 	prioritysprBasic = 0,
@@ -1697,7 +1698,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.45-sprout-loot-collect-first",
+	Version = "2.15.46-star-finish-reward-settle",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -7206,10 +7207,13 @@ end
 -- this one, so its bees never fight it and the kill pays no Stingers (Walk got 2.5x the Stingers in a
 -- user's 12 h / 6 h comparison). After this long without being its target, the fight finishes on foot.
 local VICIOUS_UNTARGETED_SECONDS = 4
-local VICIOUS_REWARD_SECONDS = 15 -- how long to stay after a kill for the Stingers to arrive
+local VICIOUS_REWARD_SECONDS = 15 -- maximum wait for delayed Stinger inventory updates after an unconfirmed fight
 -- When the bee fought this player the kill counts even if the game's count lags (ReconcileStingers adds the
 -- Stingers later), so waiting the full 15 s only delays the next find.
 local VICIOUS_REWARD_FOUGHT_SECONDS = 4
+-- Always remain in the server for at least one second after defeat so the game's kill/reward update can settle.
+-- The longer inventory-reconciliation window below still applies when the Stinger count has not updated yet.
+local VICIOUS_POST_KILL_SETTLE_SECONDS = 1
 local STINGER_LATE_SECONDS = 1800 -- Stingers the inventory shows this long after an unconfirmed kill still count
 
 -- Counts Stingers that reached the inventory after their kill was already recorded (the game's count lags). Only
@@ -7259,6 +7263,8 @@ function App:ReconcileStingers()
 end
 
 function App:FightVicious(monster, field, level, gifted, generation, thorn)
+	self.ViciousCombatStarted = nil
+	self.StarDeferredForVicious = nil
 	local walkStarted = os.clock()
 	local priorityDetails = { gifted = gifted == true, level = level }
 	local priorityInterrupt = self:MakePriorityInterrupt("vic", priorityDetails)
@@ -7325,6 +7331,10 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		return false
 	end
 	self:SetStatus("Fighting Vicious Bee on foot at " .. field.Name)
+	-- The combat flag is set only after hive claiming and travel to the field have completed.
+	-- Star targets can still override during claim/approach, but may be deferred during this fight.
+	self.ViciousCombatStarted = monster
+	self.StarDeferredForVicious = nil
 	local started, lastHiveCheck = os.clock(), os.clock()
 	local recovering, targetedAt, engaging = false, os.clock(), false
 	local seenTarget, knowsTarget = false, false -- was this player ever the bee's target; can the game tell us
@@ -7374,27 +7384,39 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		end
 		recovering = self:ViciousWalkStep(field, generation, monster, humanoid, myHumanoid, position, recovering, priorityInterrupt)
 	end
-	if priorityInterrupt() then
-		return false
-	end
 	if not self:IsRunning(generation) then
+		self.ViciousCombatStarted = nil
+		self.StarDeferredForVicious = nil
 		return false
 	end
 	-- A dying bee can lose its parts before its health replicates as 0. That used to read as "timed out": no wait for
 	-- Stingers, no kill counted, and the Main moved on (or hopped) within seconds, which can lose a reward the game
-	-- pays a moment after the death. A bee with no parts left is treated as defeated.
+	-- pays a moment after the death. A bee with no parts left is treated as defeated. Check defeat BEFORE honoring
+	-- a newly arrived star report: if the bee has already died, finish reward settlement instead of abandoning it.
 	local defeated = not monster.Parent or humanoid.Health <= 0 or not self:Position(monster)
 	if not defeated then
+		if priorityInterrupt() then
+			self.ViciousCombatStarted = nil
+			self.StarDeferredForVicious = nil
+			return false
+		end
+		self.ViciousCombatStarted = nil
+		self.StarDeferredForVicious = nil
 		self:SetStatus("Vic fight timed out")
 		return false
 	end
+	-- The battle is over now. A starred report may be selected after reward settlement; it no longer needs
+	-- to wait for this fight, but the one-second post-kill settle is protected from any interrupt.
+	self.ViciousCombatStarted = nil
+	self.StarDeferredForVicious = nil
 	self:SetStatus("Waiting for stingers")
 	local defeatedAt = os.clock()
-	local deadline = os.clock() + (seenTarget and VICIOUS_REWARD_FOUGHT_SECONDS or VICIOUS_REWARD_SECONDS)
+	local minimumSettleAt = defeatedAt + VICIOUS_POST_KILL_SETTLE_SECONDS
+	local deadline = defeatedAt + (seenTarget and VICIOUS_REWARD_FOUGHT_SECONDS or VICIOUS_REWARD_SECONDS)
 	while
 		self:IsRunning(generation)
-		and os.clock() < deadline
-		and (tonumber(self:Inventory(true).Stinger) or 0) <= startStingers
+		and (os.clock() < minimumSettleAt
+			or (os.clock() < deadline and (tonumber(self:Inventory(true).Stinger) or 0) <= startStingers))
 	do
 		task.wait(0.5)
 	end
@@ -8031,6 +8053,23 @@ function App:MakePriorityInterrupt(kind, details)
 		nextCheck = now + 0.4
 		local source, target = self:HigherPriorityThan(kind, details)
 		if target then
+			local activeVic = self.ViciousCombatStarted
+			local activeVicHumanoid = activeVic and activeVic.Parent and activeVic:FindFirstChildOfClass("Humanoid")
+			local finishCurrentVic = kind == "vic"
+				and self.Config.starFinishViciousFight == true
+				and activeVic ~= nil
+				and activeVicHumanoid ~= nil
+				and activeVicHumanoid.Health > 0
+			if finishCurrentVic then
+				-- Do not latch the interrupt: keep the star report available, and re-check after the current bee dies.
+				if self.StarDeferredForVicious ~= target then
+					local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[target.kind] or target.kind
+					self.StarDeferredForVicious = target
+					self:SetStatus("Finishing current Vicious Bee before starred " .. label)
+					self:Log("Star-priority target queued until the current Vicious fight finishes")
+				end
+				return false
+			end
 			winner = target
 			local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[target.kind] or target.kind
 			self:SetStatus("Yielding immediately to starred " .. label)
@@ -13116,7 +13155,8 @@ function UI:BuildLevelPage(key, title, heading, group, levels)
 		self:Visible(self:Slider(card, "Minimum health to accept", "vicMinHealthPercent", "", 1, 100, 1, "%"), function()
 			return App.Config.vicHealthCheck == true
 		end)
-		self:Text(card, "After claiming the hive, the Main verifies the reported Vicious Bee locally. Bees at or below this health percentage are skipped; accepted targets are locked until the fight ends. Numeric reports wait in the queue. Starred reports can still pre-empt.", T.Muted)
+		self:Toggle(card, "Finish current Vicious fight before starred target", "starFinishViciousFight")
+		self:Text(card, "ON: starred targets still interrupt hive claiming and travel, but wait until an active Vicious fight finishes. OFF: starred targets interrupt the attack at the next safe checkpoint. After a kill, the Main waits at least 1 second for reward updates before switching.", T.Muted)
 	end
 	self:Stepper(card, "Min level", levels .. "min", 1, key == "vicious" and 12 or 25)
 	self:Stepper(card, "Max level", levels .. "max", 1, key == "vicious" and 12 or 25)
@@ -14006,7 +14046,15 @@ function App:FightTarget(target, generation)
 	local recordTake = self:TakeFight(target)
 	self.ActiveTarget = target
 	if target.kind == "vic" then
-		self:FightVicious(target.object, target.field, target.level, target.gifted, generation, target.thorn)
+		local ok, failure = xpcall(function()
+			self:FightVicious(target.object, target.field, target.level, target.gifted, generation, target.thorn)
+		end, debug.traceback)
+		-- Always clear the combat/deferral marker, including when a movement or game call errors.
+		self.ViciousCombatStarted = nil
+		self.StarDeferredForVicious = nil
+		if not ok then
+			error(failure, 0)
+		end
 	elseif target.kind == "spr" then
 		self:FarmSprout(target.object, target.field, target.rarity, generation)
 	elseif target.kind == "wnd" then
