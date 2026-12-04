@@ -7,22 +7,14 @@ local CoreGui = game:GetService("CoreGui")
 local Player = Players.LocalPlayer
 local Remotes = ReplicatedStorage:WaitForChild("Events", 15)
 
-local queueTeleport =
-	(syn and syn.queue_on_teleport)
-	or queue_on_teleport
-	or (fluxus and fluxus.queue_on_teleport)
-	or (krnl and krnl.queue_on_teleport)
-
 getgenv().HiveBotState = getgenv().HiveBotState or {
 	Generation = 0,
 	Running = true,
-	QueuedForTeleport = false,
 }
 
 local State = getgenv().HiveBotState
 State.Generation += 1
 State.Running = true
-State.QueuedForTeleport = false
 
 local App = {
 	Generation = State.Generation,
@@ -174,52 +166,17 @@ function App:BuildUI()
 	}
 end
 
-function App:GetReloadPayload()
-	if getgenv().HiveBotSource and type(getgenv().HiveBotSource) == "string" then
-		return getgenv().HiveBotSource
-	end
-	if getgenv().HiveBotReloadUrl and type(getgenv().HiveBotReloadUrl) == "string" then
-		return [[
-			task.wait(1)
-			loadstring(game:HttpGet(]] .. string.format("%q", getgenv().HiveBotReloadUrl) .. [[))()
-		]]
-	end
-	return nil
-end
-
-function App:QueueBeforeTeleport()
-	if State.QueuedForTeleport or not queueTeleport then
-		return false
-	end
-	local payload = self:GetReloadPayload()
-	if not payload then
-		self:SetStatus("No HiveBotSource or HiveBotReloadUrl set for rejoin")
-		return false
-	end
-	local ok = pcall(queueTeleport, payload)
-	if ok then
-		State.QueuedForTeleport = true
-	end
-	return ok
-end
-
 function App:JoinServer(placeId, jobId)
 	local targetPlaceId = placeId or self.Config.DefaultPlaceId or game.PlaceId
 	self:SetStatus("Preparing server join...")
-	self:QueueBeforeTeleport()
 
-	local ok, err = pcall(function()
+	pcall(function()
 		if jobId and jobId ~= "" then
 			TeleportService:TeleportToPlaceInstance(targetPlaceId, jobId, Player)
 		else
 			TeleportService:Teleport(targetPlaceId, Player)
 		end
 	end)
-
-	if not ok then
-		State.QueuedForTeleport = false
-		self:SetStatus("Teleport failed: " .. tostring(err))
-	end
 end
 
 function App:WaitGameData(gen)
@@ -316,7 +273,6 @@ function App:WalkToPosition(goalPos, gen)
 			end
 		end
 	else
-		-- Fallback direct walk (no CFrame teleport)
 		humanoid:MoveTo(goalPos)
 		local t0 = os.clock()
 		while (os.clock() - t0) < self.Config.WaypointTimeout and self:IsRunning(gen) do
@@ -406,6 +362,22 @@ function App:ClaimHive(gen)
 	return self:OwnHive() ~= nil
 end
 
+function App:HasViciousBee()
+	local monsters = workspace:FindFirstChild("Monsters")
+	if not monsters then
+		return false
+	end
+	for _, monster in ipairs(monsters:GetChildren()) do
+		if monster.Name:find("Vicious Bee", 1, true) then
+			local humanoid = monster:FindFirstChildOfClass("Humanoid")
+			if humanoid and humanoid.Health > 0 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 function App:MainLoop()
 	local gen = self.Generation
 	self:BuildUI()
@@ -415,10 +387,20 @@ function App:MainLoop()
 		return
 	end
 
-	self:SetStatus("Loaded; checking hive...")
+	-- Claim the hive first before starting operations
+	self:SetStatus("Claiming hive...")
 	self:ClaimHive(gen)
 
 	while self:IsRunning(gen) do
+		-- Do not rejoin or switch servers while a Vicious Bee is present and alive[cite: 1]
+		if self:HasViciousBee() then
+			self:SetStatus("Vicious Bee active. Pausing until defeated...")
+			while self:HasViciousBee() and self:IsRunning(gen) do
+				task.wait(1)
+			end
+			self:SetStatus("Vicious Bee defeated. Resuming...")
+		end
+
 		if not self:OwnHive() then
 			self:SetStatus("No hive owned; pathfinding to slot...")
 			self:ClaimHive(gen)
