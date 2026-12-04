@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.28-hive-path"
+getgenv()._bhMainRelease = "2.15.30-hive-claim-fix"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.28-hive-path",
+	Version = "2.15.30-hive-claim-fix",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5571,12 +5571,15 @@ end
 -- Ordinary ground navigation through Roblox PathfindingService and Humanoid:MoveTo.
 function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 	if typeof(position) ~= "Vector3" or not self:IsRunning(generation) or (interrupt and interrupt()) then
+		self.LastPathFailure = "invalid destination or movement was cancelled"
 		return false
 	end
 	local character, humanoid, root = self:WaitCharacter(generation)
 	if not root or not character or not self:IsRunning(generation) then
+		self.LastPathFailure = "character is not available"
 		return false
 	end
+	self.LastPathFailure = nil
 	self:CancelMovement()
 	local serial = self.MovementSerial
 	local acceptedRadius = radius or 4
@@ -5608,9 +5611,14 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 			AgentCanClimb = true,
 			WaypointSpacing = 5,
 		})
-		local computed = pcall(function()
+		local computed, computeError = pcall(function()
 			path:ComputeAsync(root.Position, position)
 		end)
+		if not computed then
+			self.LastPathFailure = "path computation error: " .. tostring(computeError)
+		elseif path.Status ~= Enum.PathStatus.Success then
+			self.LastPathFailure = "PathfindingService returned " .. tostring(path.Status)
+		end
 
 		if computed and path.Status == Enum.PathStatus.Success then
 			local waypoints = path:GetWaypoints()
@@ -5663,6 +5671,15 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 					or (blockedAt and blockedAt <= index)
 					or (root.Position - waypoint.Position).Magnitude > waypointRadius + 2
 				then
+					if stalled then
+						self.LastPathFailure = ("no movement progress at waypoint %d/%d"):format(index, #waypoints)
+					elseif blockedAt and blockedAt <= index then
+						self.LastPathFailure = ("path blocked at waypoint %d"):format(index)
+					elseif alive() then
+						self.LastPathFailure = ("waypoint %d was not reached"):format(index)
+					else
+						self.LastPathFailure = "movement was cancelled or the character changed"
+					end
 					complete = false
 					break
 				end
@@ -5691,10 +5708,13 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 	if self.MovementSerial == serial then
 		self:CancelMovement()
 	end
+	if not arrived and not self.LastPathFailure then
+		self.LastPathFailure = "no usable path was completed"
+	end
 	return arrived
 end
 
-function App:MoveTo(position, generation, interrupt)
+function App:MoveTo(position, generation, interrupt, arrivalRadius, preferNativePathfinding)
 	if not self:IsRunning(generation) or (interrupt and interrupt()) then
 		return false
 	end
@@ -5702,18 +5722,37 @@ function App:MoveTo(position, generation, interrupt)
 	if not root or typeof(position) ~= "Vector3" then
 		return false
 	end
-	if (root.Position - position).Magnitude <= 4 then
+	arrivalRadius = math.max(1, tonumber(arrivalRadius) or 4)
+	if (root.Position - position).Magnitude <= arrivalRadius then
 		return true
 	end
 
-	-- Prefer the existing in-game route graph for long trips so official cannons, portals and
-	-- slingshots remain usable. Non-toy aerial shortcuts are filtered out in Logic.atlasPlan.
+	-- Hive claiming prioritizes Roblox's native pathfinder. If the navmesh cannot reach the
+	-- hive approach, the map graph is the fallback and may use a real in-game cannon.
+	local pathAttempts = preferNativePathfinding and 1 or 3
+	if preferNativePathfinding then
+		if self:PathfindTo(position, generation, arrivalRadius, interrupt, pathAttempts) then
+			return true
+		end
+		if not self:IsRunning(generation) or (interrupt and interrupt()) then
+			return false
+		end
+		local _, _, currentRoot = self:Character()
+		if not currentRoot then
+			return false
+		end
+		self:Log("Native pathfinding could not reach the hive approach; trying the in-game walking route")
+	end
+
+	-- Prefer the existing in-game route graph for long trips so official cannons and other
+	-- ordinary in-game toys remain usable. Non-toy aerial shortcuts stay filtered out.
 	if self.Config.movement == "Walk" then
 		local offset = position - root.Position
 		if Vector3.new(offset.X, 0, offset.Z).Magnitude >= 32 or math.abs(offset.Y) >= 7 then
 			self:CancelMovement()
 			local serial = self.MovementSerial
 			if self:AtlasWalk(position, generation, serial, interrupt) then
+				self.LastPathFailure = nil
 				return true
 			end
 			if not self:IsRunning(generation) or self.MovementSerial ~= serial or (interrupt and interrupt()) then
@@ -5722,8 +5761,9 @@ function App:MoveTo(position, generation, interrupt)
 		end
 	end
 
-	-- Movement uses only ordinary Humanoid controls and Roblox pathfinding.
-	return self:PathfindTo(position, generation, 4, interrupt, 3)
+	-- Movement uses ordinary Humanoid controls and Roblox pathfinding. Callers such as hive
+	-- claiming can request a smaller arrival radius so the final interaction check is reliable.
+	return self:PathfindTo(position, generation, arrivalRadius, interrupt, pathAttempts)
 end
 
 function App:BossAlive(character, generation)
@@ -5871,21 +5911,25 @@ function App:ClaimHive(generation)
 		platforms = workspace:FindFirstChild("HivePlatforms")
 	end
 	if not platforms then
+		self:SetStatus("Hive platforms have not loaded")
 		return false
 	end
 
-	local _, _, initialRoot = self:Character()
+	local _, _, initialRoot = self:WaitCharacter(generation)
 	if not initialRoot then
+		self:SetStatus("Waiting for character before claiming hive")
 		return false
 	end
+
 	local candidates = {}
 	for _, hive in ipairs(platforms:GetChildren()) do
 		local owner = hive:FindFirstChild("PlayerRef")
 		local reference = hive:FindFirstChild("Hive")
 		local platform = hive:FindFirstChild("Platform")
 		local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
-		if owner and not owner.Value and platform and platform:IsA("BasePart") and id then
+		if owner and owner.Value == nil and platform and platform:IsA("BasePart") and id and id.Value ~= nil then
 			candidates[#candidates + 1] = {
+				hive = hive,
 				owner = owner,
 				platform = platform,
 				id = id,
@@ -5897,72 +5941,138 @@ function App:ClaimHive(generation)
 		return a.distance < b.distance
 	end)
 
-	for pass = 1, 2 do
-		for _, candidate in ipairs(candidates) do
+	if #candidates == 0 then
+		self:SetStatus("No unclaimed hive is currently available")
+		return false
+	end
+
+	local function horizontalDistance(root, platform)
+		return Vector3.new(root.Position.X - platform.Position.X, 0, root.Position.Z - platform.Position.Z).Magnitude
+	end
+
+	local function claimIfClose(candidate)
+		local _, _, root = self:Character()
+		if not root or horizontalDistance(root, candidate.platform) > 9 then
+			return false
+		end
+		for attempt = 1, 5 do
 			if not self:IsRunning(generation) then
 				return false
 			end
 			if self:OwnHive() then
 				return true
 			end
-			if candidate.owner.Value ~= nil or not candidate.platform.Parent then
-				continue
-			end
-
-			local _, _, root = self:Character()
-			if not root then
+			if candidate.owner.Value ~= nil then
+				self:Log("That hive was claimed by another player")
 				return false
 			end
-			local platform = candidate.platform
-			local towardPlayer = Vector3.new(
-				root.Position.X - platform.Position.X,
-				0,
-				root.Position.Z - platform.Position.Z
-			)
-			if towardPlayer.Magnitude < 0.1 then
-				towardPlayer = Vector3.new(platform.CFrame.LookVector.X, 0, platform.CFrame.LookVector.Z)
-			end
-			if towardPlayer.Magnitude < 0.1 then
-				towardPlayer = Vector3.new(0, 0, -1)
-			end
-			towardPlayer = towardPlayer.Unit
 
-			-- Aim for a walkable point just outside the near edge, not the exact pad centre.
-			-- The game accepts a claim from nearby, so there is no reason to force the avatar onto scenery.
-			local halfFootprint = math.max(platform.Size.X, platform.Size.Z) * 0.5
-			local edgeOffset = math.min(halfFootprint + 0.5, 6.5)
-			local approach = platform.Position
-				+ towardPlayer * edgeOffset
-				+ Vector3.new(0, platform.Size.Y * 0.5 + 3, 0)
-
-			self:SetStatus(("Walking to nearest hive (%d studs)"):format(math.floor((root.Position - approach).Magnitude)))
-			if self:PathfindTo(approach, generation, 2.5, nil, 3) then
-				local _, _, arrivedRoot = self:Character()
-				local nearHive = arrivedRoot ~= nil
-					and Vector3.new(arrivedRoot.Position.X - platform.Position.X, 0, arrivedRoot.Position.Z - platform.Position.Z).Magnitude <= 9
-				if not nearHive then
-					continue
-				end
-				for _ = 1, 3 do
-					if not self:IsRunning(generation) then
-						return false
-					end
-					if self:OwnHive() then
-						return true
-					end
-					if candidate.owner.Value ~= nil then
-						break -- another player claimed this hive first
-					end
-					self:Remote("ClaimHive", candidate.id.Value)
-					task.wait(0.3)
-				end
+			local sent, result = self:Remote("ClaimHive", candidate.id.Value)
+			if not sent then
+				self:Log("Hive claim request failed: " .. tostring(result))
+				return false
 			end
+			local deadline = os.clock() + 0.7
+			repeat
+				if self:OwnHive() then
+					self:SetStatus("Hive claimed")
+					return true
+				end
+				if candidate.owner.Value ~= nil then
+					break
+				end
+				task.wait(0.1)
+			until not self:IsRunning(generation) or os.clock() >= deadline
 		end
-		if pass < 2 then
-			 task.wait(0.4)
+		local claimed = self:OwnHive() ~= nil
+		if not claimed then
+			self:Log("Hive claim requests were sent, but the server did not assign this hive")
+		end
+		return claimed
+	end
+
+	for _, candidate in ipairs(candidates) do
+		if not self:IsRunning(generation) then
+			return false
+		end
+		if self:OwnHive() then
+			return true
+		end
+		if candidate.owner.Value ~= nil or not candidate.platform.Parent then
+			continue
+		end
+
+		local _, _, root = self:Character()
+		if not root then
+			return false
+		end
+		local platform = candidate.platform
+		local towardPlayer = Vector3.new(
+			root.Position.X - platform.Position.X,
+			0,
+			root.Position.Z - platform.Position.Z
+		)
+		if towardPlayer.Magnitude < 0.1 then
+			towardPlayer = Vector3.new(platform.CFrame.LookVector.X, 0, platform.CFrame.LookVector.Z)
+		end
+		if towardPlayer.Magnitude < 0.1 then
+			towardPlayer = Vector3.new(0, 0, -1)
+		end
+		towardPlayer = towardPlayer.Unit
+		local side = Vector3.new(-towardPlayer.Z, 0, towardPlayer.X)
+
+		-- Try the player's side first, then the two sides and the far side. A single target
+		-- can be blocked by a hive model, decoration or an awkward navmesh edge.
+		local directions = { towardPlayer, side, -side, -towardPlayer }
+		local approachRadius = math.min(math.max(platform.Size.X, platform.Size.Z) * 0.5, 5.5)
+		approachRadius = math.max(4.5, approachRadius)
+
+		for directionIndex, direction in ipairs(directions) do
+			if not self:IsRunning(generation) or candidate.owner.Value ~= nil then
+				break
+			end
+			local _, _, currentRoot = self:Character()
+			if not currentRoot then
+				return false
+			end
+			if horizontalDistance(currentRoot, platform) <= 9 and claimIfClose(candidate) then
+				return true
+			end
+
+			-- Keep the target on the avatar's current floor plane. Platform.Position is the
+			-- part's centre, not necessarily a valid pathfinding waypoint height.
+			local approach = Vector3.new(
+				platform.Position.X + direction.X * approachRadius,
+				currentRoot.Position.Y,
+				platform.Position.Z + direction.Z * approachRadius
+			)
+			self:SetStatus(("Walking to nearest hive (%d studs, route %d/4)"):format(
+				math.floor((currentRoot.Position - approach).Magnitude), directionIndex
+			))
+			self.LastPathFailure = nil
+
+			-- MoveTo uses the map walking graph for long distances, which can route through
+			-- actual in-game cannons, then falls back to Roblox PathfindingService/Humanoid:MoveTo.
+			local reached = self:MoveTo(approach, generation, nil, 2.5, true)
+			local _, _, arrivedRoot = self:Character()
+			if arrivedRoot and horizontalDistance(arrivedRoot, platform) <= 9 then
+				if claimIfClose(candidate) then
+					self:SetStatus("Hive claimed")
+					return true
+				end
+			elseif not reached then
+				local reason = self.LastPathFailure or "walking route did not reach the approach point"
+				self:Log("Hive approach route " .. directionIndex .. " failed: " .. tostring(reason))
+			end
 		end
 	end
-	return self:OwnHive() ~= nil
+
+	if self:OwnHive() then
+		self:SetStatus("Hive claimed")
+		return true
+	end
+	self:SetStatus("Could not reach or claim an available hive; check the log for route details")
+	return false
 end
 
 function App:MonsterLevel(monster)
