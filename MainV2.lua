@@ -3,13 +3,20 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local PathfindingService = game:GetService("PathfindingService")
 local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
 
 local Player = Players.LocalPlayer
 local Remotes = ReplicatedStorage:WaitForChild("Events", 15)
 
+-- Configuration for the Main script using your shared Room Key
+getgenv().room_key = "bh_588365383_25d694b5723a498a9a214681"
+local RELAY = "https://relay.bubblevichop.party"
+local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
+
 getgenv().HiveBotState = getgenv().HiveBotState or {
 	Generation = 0,
 	Running = true,
+	QueuedForTeleport = false,
 }
 
 local State = getgenv().HiveBotState
@@ -87,7 +94,7 @@ function App:BuildUI()
 	title.Size = UDim2.new(1, -16, 0, 26)
 	title.Position = UDim2.fromOffset(8, 6)
 	title.BackgroundTransparency = 1
-	title.Text = "Hive Walker & Joiner (Gen " .. tostring(self.Generation) .. ")"
+	title.Text = "Main Tracker & Vicious Killer"
 	title.TextColor3 = Color3.fromRGB(240, 244, 248)
 	title.TextSize = 14
 	title.Font = Enum.Font.GothamBold
@@ -362,20 +369,79 @@ function App:ClaimHive(gen)
 	return self:OwnHive() ~= nil
 end
 
-function App:HasViciousBee()
+function App:GetViciousBee()
 	local monsters = workspace:FindFirstChild("Monsters")
-	if not monsters then
-		return false
-	end
+	if not monsters then return nil end
 	for _, monster in ipairs(monsters:GetChildren()) do
 		if monster.Name:find("Vicious Bee", 1, true) then
 			local humanoid = monster:FindFirstChildOfClass("Humanoid")
 			if humanoid and humanoid.Health > 0 then
-				return true
+				return monster
 			end
 		end
 	end
-	return false
+	return nil
+end
+
+function App:AttackViciousBee(vicious)
+	local char = Player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local vicHrp = vicious:FindFirstChild("HumanoidRootPart") or vicious:FindFirstChildWhichIsA("BasePart")
+	if hrp and vicHrp then
+		self:SetStatus("Attacking Vicious Bee...")
+		while vicious and vicious.Parent and self:IsRunning() do
+			local humanoid = vicious:FindFirstChildOfClass("Humanoid")
+			if not humanoid or humanoid.Health <= 0 then break end
+			pcall(function()
+				hrp.CFrame = vicHrp.CFrame + Vector3.new(0, 3, 0)
+			end)
+			task.wait(0.5)
+		end
+		self:SetStatus("Vicious Bee defeated!")
+	end
+end
+
+-- Function to topic-hash the room key for Relay communication matching the alt searcher
+function App:GetTopic(room)
+	if #room <= 48 and room:match("^[%w_%-]+$") then
+		return "nh_" .. room
+	end
+	local first, second = 5381, 52711
+	for i = 1, #room do
+		local byte = room:byte(i)
+		first = (first * 33 + byte) % 4294967296
+		second = (second * 31 + byte) % 4294967296
+	end
+	return ("nh_%08x%08x"):format(first, second)
+end
+
+function App:PollAltFindings()
+	local req = request or http_request or (syn and syn.request)
+	if not req then return nil end
+	
+	local topic = self:GetTopic(getgenv().room_key)
+	local success, res = pcall(function()
+		return req({
+			Url = RELAY .. "/" .. topic .. "/json?poll=1&since=0m",
+			Method = "GET",
+			Headers = { ["X-BubbleHop-Client"] = CLIENT_KEY }
+		})
+	end)
+
+	if success and res and res.StatusCode == 200 then
+		for line in res.Body:gmatch("[^\r\n]+") do
+			local ok, envelope = pcall(HttpService.JSONDecode, HttpService, line)
+			if ok and type(envelope) == "table" and type(envelope.message) == "string" then
+				local decoded, message = pcall(HttpService.JSONDecode, HttpService, envelope.message)
+				if decoded and type(message) == "table" then
+					if message.t == "vic" and message.job and message.job ~= game.JobId then
+						return message.job -- Returns target server job ID with a Vicious Bee
+					end
+				end
+			end
+		end
+	end
+	return nil
 end
 
 function App:MainLoop()
@@ -387,27 +453,32 @@ function App:MainLoop()
 		return
 	end
 
-	-- Claim the hive first before starting operations
 	self:SetStatus("Claiming hive...")
 	self:ClaimHive(gen)
 
 	while self:IsRunning(gen) do
-		-- Do not rejoin or switch servers while a Vicious Bee is present and alive[cite: 1]
-		if self:HasViciousBee() then
-			self:SetStatus("Vicious Bee active. Pausing until defeated...")
-			while self:HasViciousBee() and self:IsRunning(gen) do
-				task.wait(1)
+		-- Check if there is an active Vicious Bee in the current server
+		local vicious = self:GetViciousBee()
+		if vicious then
+			self:SetStatus("Vicious Bee found! Engaging...")
+			self:AttackViciousBee(vicious)
+		else
+			-- Poll alt findings via the relay key for discovered Vicious Bees in other servers
+			self:SetStatus("Scanning alt data for Vicious Bees...")
+			local targetJob = self:PollAltFindings()
+			if targetJob then
+				self:SetStatus("Found server with Vicious Bee! Teleporting...")
+				self:JoinServer(game.PlaceId, targetJob)
+				task.wait(10)
 			end
-			self:SetStatus("Vicious Bee defeated. Resuming...")
 		end
 
 		if not self:OwnHive() then
 			self:SetStatus("No hive owned; pathfinding to slot...")
 			self:ClaimHive(gen)
-		else
-			self:SetStatus("Active and holding hive")
 		end
-		task.wait(self.Config.LoopInterval)
+		
+		task.wait(3.0)
 	end
 end
 
