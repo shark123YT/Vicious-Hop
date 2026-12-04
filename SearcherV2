@@ -4,7 +4,7 @@ local Workspace = game:GetService("Workspace")
 
 local CONFIG = {
     RoomKey = "bh_588365383_25d694b5723a498a9a214681",
-    RelayUrl = "https://YOUR_RELAY_ENDPOINT_HERE", -- Replace with your relay base URL
+    RelayUrl = "[http://127.0.0.1:8787](http://127.0.0.1:8787)", -- Replace with your relay base URL
     ScanInterval = 3,
     ReportCooldown = 25
 }
