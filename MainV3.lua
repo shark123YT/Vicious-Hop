@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.36-priority-routing"
+getgenv()._bhMainRelease = "2.15.37-oil-star-level-priority"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -284,6 +284,8 @@ end
 function Logic.pickTask(state)
 	if state.hopping then
 		return "wait"
+	elseif state.event and state.eventStar then
+		return "report"
 	elseif state.loot then
 		return "loot"
 	end
@@ -698,8 +700,9 @@ Logic.SproutRank = {
 	Festive = 8,
 }
 
--- A higher level only wins among reports at most this many seconds older than the newest: finds taken were gone
--- on arrival at an average 159 s old (a user's dashboard, 2026-12-03), so freshness matters more than level.
+-- After target-type and Vicious-level priority have selected the best rank, prefer reports close to the
+-- newest report in that rank. This avoids stale same-rank reports while still allowing a high level to beat
+-- a lower level that was reported more recently.
 Logic.REPORT_FRESH_GAP = 30
 
 Logic.ReportKindPriority = {
@@ -709,8 +712,26 @@ Logic.ReportKindPriority = {
 	wnd = 2,
 }
 
--- Configurable target priority. The base rank decides between target types; small bonuses
--- break ties in favour of gifted Vicious Bees and higher-rarity sprouts.
+-- Supreme sprouts and Gifted Vicious Bees can be promoted above every ordinary target.
+-- This is intentionally a separate class, not just another configurable numeric priority.
+function Logic.isStarPriorityTarget(config, kind, details)
+	if not config or config.starpriority ~= true or type(details) ~= "table" then
+		return false
+	end
+	return (kind == "vic" and details.gifted == true)
+		or (kind == "spr" and details.rarity == "Supreme")
+end
+
+-- Each Vicious level has its own rank. Defaults rank level 12 above 11 ... above 1;
+-- after higher-level reports are taken/expire, the lower-level reports remain eligible.
+function Logic.vicLevelPriority(config, level)
+	level = math.clamp(math.floor(tonumber(level) or 1), 1, 12)
+	local key = "priorityvic" .. tostring(level)
+	return Logic.number(config and config[key], level, 1, 12)
+end
+
+-- Configurable target priority. Base rank chooses the target type; Vicious level rank
+-- then orders bees within that type. Star targets are an absolute class above ordinary targets.
 function Logic.targetPriority(config, kind, details)
 	local defaults = Logic.ReportKindPriority
 	local key = ({ mon = "prioritymon", vic = "priorityvic", spr = "priorityspr", wnd = "prioritywnd" })[kind]
@@ -722,9 +743,15 @@ function Logic.targetPriority(config, kind, details)
 			base = override
 		end
 	end
+	if Logic.isStarPriorityTarget(config, kind, details) then
+		return 1000000
+	end
 	local score = base * 100
-	if kind == "vic" and details and details.gifted == true then
-		score += 1
+	if kind == "vic" and details then
+		score += Logic.vicLevelPriority(config, details.level or details.lvl) * 0.1
+		if details.gifted == true then
+			score += 0.01
+		end
 	elseif kind == "spr" and details then
 		score += (Logic.SproutRank[details.rarity] or 0) * 0.01
 	end
@@ -762,7 +789,7 @@ end
 -- Which of two reports of the same kind priority to take. Sprouts: rarity, then the emptier server (R12: other
 -- players collect the same drops). Vicious: level, or with enough of this account's own outcomes (odds), expected
 -- Stingers = level x kill chance (R6). Then the fresher report.
-function Logic.eventBefore(a, b, odds)
+function Logic.eventBefore(a, b, odds, config)
 	if not b then
 		return true
 	end
@@ -775,6 +802,14 @@ function Logic.eventBefore(a, b, odds)
 	else
 		left, right = a.lvl or 0, b.lvl or 0
 		if a.kind == "vic" and b.kind == "vic" then
+			local levelA = Logic.vicLevelPriority(config, a.lvl)
+			local levelB = Logic.vicLevelPriority(config, b.lvl)
+			if levelA ~= levelB then
+				return levelA > levelB
+			end
+			if (tonumber(a.lvl) or 0) ~= (tonumber(b.lvl) or 0) then
+				return (tonumber(a.lvl) or 0) > (tonumber(b.lvl) or 0)
+			end
 			local ca, cb = Logic.vicKillChance(odds, a.lvl, a.gifted), Logic.vicKillChance(odds, b.lvl, b.gifted)
 			if ca and cb then
 				left, right = left * ca, right * cb
@@ -1182,6 +1217,7 @@ local Defaults = {
 	priorityvic = 4,
 	priorityspr = 3,
 	prioritywnd = 2,
+	starpriority = true,
 	prioritysprBasic = 0,
 	prioritysprRare = 0,
 	prioritysprMoon = 0,
@@ -1191,6 +1227,18 @@ local Defaults = {
 	prioritysprSupreme = 0,
 	prioritysprFestive = 0,
 	prioritysprUnknown = 0,
+	priorityvic1 = 1,
+	priorityvic2 = 2,
+	priorityvic3 = 3,
+	priorityvic4 = 4,
+	priorityvic5 = 5,
+	priorityvic6 = 6,
+	priorityvic7 = 7,
+	priorityvic8 = 8,
+	priorityvic9 = 9,
+	priorityvic10 = 10,
+	priorityvic11 = 11,
+	priorityvic12 = 12,
 	sproutpriority = {},
 	hook = "",
 	uid = "",
@@ -1336,6 +1384,18 @@ local Ranges = {
 	prioritysprSupreme = { 0, 5 },
 	prioritysprFestive = { 0, 5 },
 	prioritysprUnknown = { 0, 5 },
+	priorityvic1 = { 1, 12 },
+	priorityvic2 = { 1, 12 },
+	priorityvic3 = { 1, 12 },
+	priorityvic4 = { 1, 12 },
+	priorityvic5 = { 1, 12 },
+	priorityvic6 = { 1, 12 },
+	priorityvic7 = { 1, 12 },
+	priorityvic8 = { 1, 12 },
+	priorityvic9 = { 1, 12 },
+	priorityvic10 = { 1, 12 },
+	priorityvic11 = { 1, 12 },
+	priorityvic12 = { 1, 12 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
 	clickrate = { 0.05, 2 },
@@ -1556,7 +1616,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.36-priority-routing",
+	Version = "2.15.37-oil-star-level-priority",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4351,6 +4411,7 @@ function App:Load()
 		tkills = 0,
 		tgifted = 0,
 		tstingers = 0,
+		oilLastUsed = 0,
 		tsprouts = 0,
 		twindy = 0,
 		tmondo = 0,
@@ -6308,21 +6369,23 @@ end
 
 function App:FindVicious(expectedField, unfiltered)
 	local monsters = workspace:FindFirstChild("Monsters")
-	local best, bestField, bestLevel, bestGifted
+	local best, bestField, bestLevel, bestGifted, bestPriority
 	for _, monster in ipairs(monsters and monsters:GetChildren() or {}) do
 		if monster.Name:find("Vicious Bee", 1, true) and not self.Completed[monster] then
 			local humanoid = monster:FindFirstChildOfClass("Humanoid")
 			local gifted, level = monster.Name:find("Gifted", 1, true) ~= nil, self:MonsterLevel(monster)
 			local field = self:Field(self:Position(monster), true)
+			local priority = Logic.targetPriority(self.Config, "vic", { level = level, gifted = gifted })
 			if
 				humanoid
 				and humanoid.Health > 0
 				and self:FieldAllowed(field)
 				and (not expectedField or field == expectedField)
-				and (unfiltered or Logic.vicAllowed(self.Config, level, gifted))
-				and (not best or (gifted and not bestGifted) or (gifted == bestGifted and level > bestLevel))
+				and (unfiltered or Logic.vicAllowed(self.Config, level, gifted)
+					or Logic.isStarPriorityTarget(self.Config, "vic", { level = level, gifted = gifted }))
+				and (not best or priority > bestPriority or (priority == bestPriority and level > bestLevel))
 			then
-				best, bestField, bestLevel, bestGifted = monster, field, level, gifted
+				best, bestField, bestLevel, bestGifted, bestPriority = monster, field, level, gifted, priority
 			end
 		end
 	end
@@ -6812,16 +6875,36 @@ function App:UseOil(activity)
 	if not self.Config.autooil or self.Config.oiltasks[activity] ~= true then
 		return false
 	end
-	local now = os.clock()
-	if now < (self.NextOilCheck or 0) then
+	local nowClock, nowUnix = os.clock(), os.time()
+	if nowClock < (self.NextOilCheck or 0) then
 		return false
 	end
-	self.NextOilCheck = now + 1
-	if (tonumber(self:Inventory().Oil) or 0) < 1 or self:OilRemaining() ~= 0 then
+	-- One shared cooldown for every selected activity. Persist it so a server hop or script reload
+	-- cannot consume another Oil while the previous 10-minute effect should still be active.
+	local lastUsed = tonumber(self.Stats and self.Stats.oilLastUsed) or 0
+	local localRemaining = OIL_SECONDS - math.max(0, nowUnix - lastUsed)
+	if localRemaining > 0 then
+		self.NextOilCheck = nowClock + math.min(30, localRemaining)
 		return false
 	end
-	self.NextOilCheck = now + 10
-	return self:Remote("PlayerActivesCommand", { Name = "Oil" }) and true or false
+	self.NextOilCheck = nowClock + 5
+	local buffRemaining = self:OilRemaining()
+	if buffRemaining == nil or buffRemaining > 0 then
+		-- Unknown buff state is fail-closed: do not waste an Oil because the buff API failed.
+		return false
+	end
+	if (tonumber(self:Inventory().Oil) or 0) < 1 then
+		return false
+	end
+	local ok = self:Remote("PlayerActivesCommand", { Name = "Oil" })
+	if ok then
+		self.Stats.oilLastUsed = nowUnix
+		self.NextOilCheck = nowClock + OIL_SECONDS
+		self:Save()
+		self:Log(("Used Oil for %s; next use in 10 minutes"):format(tostring(activity)))
+		return true
+	end
+	return false
 end
 
 -- Whether the Vicious Bee is fighting this player: true, false, or nil when the game gives no Target to read.
@@ -7661,7 +7744,8 @@ function App:FindSprout(exclude)
 			and sprout ~= exclude
 			and not self.Completed[sprout]
 			and self:FieldAllowed(field, self.Config.fieldsoff)
-			and Logic.sproutAllowed(self.Config, kind)
+			and (Logic.sproutAllowed(self.Config, kind)
+				or Logic.isStarPriorityTarget(self.Config, "spr", { rarity = kind }))
 			and (not best or rank[kind] > rank[bestType])
 		then
 			best, bestField, bestType = sprout, field, kind
@@ -8634,12 +8718,14 @@ function Backend:Heartbeat()
 	end
 	local sprouts = {}
 	for _, rarity in ipairs(Logic.SproutRarities) do
-		if Logic.modeEnabled(App.Config, "spr") and Logic.sproutAllowed(App.Config, rarity) then
+		if Logic.modeEnabled(App.Config, "spr") and (Logic.sproutAllowed(App.Config, rarity)
+			or Logic.isStarPriorityTarget(App.Config, "spr", { rarity = rarity })) then
 			sprouts[#sprouts + 1] = rarity
 		end
 	end
 	-- Searchers keep only the rarities listed here, so an unrecognised sprout is listed when it is allowed.
-	if Logic.modeEnabled(App.Config, "spr") and Logic.sproutAllowed(App.Config, "Unknown") then
+	if Logic.modeEnabled(App.Config, "spr") and (Logic.sproutAllowed(App.Config, "Unknown")
+		or Logic.isStarPriorityTarget(App.Config, "spr", { rarity = "Unknown" })) then
 		sprouts[#sprouts + 1] = "Unknown"
 	end
 	self:Publish({
@@ -8706,11 +8792,13 @@ function Backend:NextEvent()
 		if event.kind == "mon" then
 			matching = matching and App:BeeCount() >= 25
 		elseif event.kind == "vic" then
-			matching = matching and Logic.vicAllowed(App.Config, event.lvl, event.gifted)
+			matching = matching and (Logic.vicAllowed(App.Config, event.lvl, event.gifted)
+				or Logic.isStarPriorityTarget(App.Config, "vic", event))
 		elseif event.kind == "wnd" then
 			matching = matching and Logic.windyAllowed(App.Config, event.lvl)
 		elseif event.kind == "spr" then
-			matching = matching and Logic.sproutAllowed(App.Config, event.rarity)
+			matching = matching and (Logic.sproutAllowed(App.Config, event.rarity)
+				or Logic.isStarPriorityTarget(App.Config, "spr", event))
 		end
 		if matching then
 			local rank = Logic.targetPriority(App.Config, event.kind, event)
@@ -8732,7 +8820,7 @@ function Backend:NextEvent()
 			local better = not best or event.last > best.last
 			if best and event.last == best.last then
 				if event.kind == best.kind then
-					better = Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds)
+					better = Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds, App.Config)
 				else
 					better = (Logic.ReportKindPriority[event.kind] or 0) > (Logic.ReportKindPriority[best.kind] or 0)
 				end
@@ -12800,6 +12888,13 @@ function UI:BuildUtilityPage()
 	self:Slider(priorities, "Vicious Bee", "priorityvic", "", 1, 5, 1, "")
 	self:Slider(priorities, "Sprouts", "priorityspr", "", 1, 5, 1, "")
 	self:Slider(priorities, "Windy Bee", "prioritywnd", "", 1, 5, 1, "")
+	self:Toggle(priorities, "Star priority: immediately take Gifted Vicious / Supreme Sprout reports", "starpriority")
+	self:Text(priorities, "Star targets override numeric priorities and the normal Vicious level / sprout rarity filters. Their target mode and field permissions must still be enabled.")
+	local vicLevels = self:Card(page, "Vicious level priorities")
+	self:Text(vicLevels, "Higher values are selected first. Defaults rank level 12 above 11 down to level 1; lower levels remain eligible when higher-level reports are no longer available.")
+	for level = 12, 1, -1 do
+		self:Slider(vicLevels, ("Vicious level %d"):format(level), "priorityvic" .. tostring(level), "", 1, 12, 1, "")
+	end
 	local loot = self:Card(page, "Loot collection")
 	self:Toggle(loot, "Farm precise targets", "farmprecise")
 	self:Toggle(loot, "Auto Oil", "autooil")
@@ -13505,6 +13600,11 @@ function App:PendingWorkPause(generation)
 	if self.Hopping then
 		return 0.25
 	end
+	local urgentEvent = self.Config.room ~= "" and Backend:NextEvent() or nil
+	if urgentEvent and Logic.isStarPriorityTarget(self.Config, urgentEvent.kind, urgentEvent) then
+		self:SetStatus("Yielding pending loot to star-priority " .. (urgentEvent.kind == "vic" and "Gifted Vicious Bee" or "Supreme Sprout"))
+		return nil -- keep the pending loot for later; take the star-priority report first
+	end
 	-- Pending loot is one sub-task with its own limit (SUBTASK_BUDGETS.loot), however many passes it takes.
 	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot
 		or (self.Config.planters and self.PendingPlanterLoot)
@@ -13670,6 +13770,7 @@ function App:SchedulerState(ran)
 	local targetPriority = target and Logic.targetPriority(self.Config, target.kind, target) or 0
 	local activeSproutPriority = self.ActiveSprout and Logic.targetPriority(self.Config, "spr", { rarity = self.ActiveSprout.kind }) or 0
 	local eventPriority = event and Logic.targetPriority(self.Config, event.kind, event) or 0
+	local eventStar = event ~= nil and Logic.isStarPriorityTarget(self.Config, event.kind, event)
 	if event and not self.ReportWaitingSince then
 		self.ReportWaitingSince = os.clock()
 	elseif not event and not target then
@@ -13689,7 +13790,8 @@ function App:SchedulerState(ran)
 		target = target and target.kind, targetPriority = targetPriority, activeSproutPriority = activeSproutPriority,
 		ownHive = target ~= nil and self:OwnHive(),
 		looking = self.Take ~= nil and os.clock() - self.Take.arrived < TAKE_LOOK_SECONDS,
-		event = event and event.kind, eventPriority = eventPriority, routineDue = now - last >= ROUTINE_INTERVAL,
+		event = event and event.kind, eventPriority = eventPriority, eventStar = eventStar,
+		routineDue = now - last >= ROUTINE_INTERVAL,
 		choresRan = ran.chores, bossesRan = ran.bosses, targetInfo = target, eventInfo = event,
 	}
 end
