@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.32-vic-webhook-hazards"
+getgenv()._bhMainRelease = "2.15.33-vic-spike-dodge"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.32-vic-webhook-hazards",
+	Version = "2.15.33-vic-spike-dodge",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6514,7 +6514,10 @@ function App:Report(scheduled)
 	return ok and sent or false
 end
 
--- Atlas keeps the disk's position unsafe briefly after the warning part disappears.
+-- The Vicious Bee creates a WarningDisk before the spike appears. The game then adds
+-- the actual spike as a direct child of Workspace.Particles named "Thorn". Track both:
+-- the disk gives an early warning, while the Thorn keeps the danger active after the
+-- disk vanishes. Do not match Particles.Vicious.Thorn (the bee's decorative body parts).
 function App:ViciousSpikes()
 	local now = os.clock()
 	if now < (self.NextViciousSpikeScan or 0) then
@@ -6525,16 +6528,22 @@ function App:ViciousSpikes()
 	self.ViciousSpikePositions = active
 	local particles = workspace:FindFirstChild("Particles")
 	if particles then
-		-- WarningDisk parts are sometimes nested below effect models, not direct children of Particles.
-		-- Track descendants as they appear so short-lived circles are captured without rescanning the
-		-- entire effects tree on every combat frame.
+		-- Descendant events catch short-lived warning disks and the direct-child Thorn without
+		-- rescanning the complete effects tree on every combat frame.
 		local tracker = self.ViciousWarningTracker
 		if not tracker or tracker.folder ~= particles then
-			tracker = { folder = particles, disks = {} }
+			tracker = { folder = particles, disks = {}, spikes = {} }
 			self.ViciousWarningTracker = tracker
 			local function consider(instance)
-				if instance and instance:IsA("BasePart") and instance.Name == "WarningDisk" then
+				if not instance or not instance:IsA("BasePart") then
+					return
+				end
+				if instance.Name == "WarningDisk" then
 					tracker.disks[instance] = true
+				elseif instance.Name == "Thorn" and instance.Parent == particles then
+					-- The inspector found Workspace.Particles.Thorn (MeshPart), distinct
+					-- from Workspace.Particles.Vicious.Thorn (bee decoration).
+					tracker.spikes[instance] = true
 				end
 			end
 			for _, descendant in ipairs(particles:GetDescendants()) do
@@ -6550,8 +6559,10 @@ function App:ViciousSpikes()
 			end)
 			self:Connect(particles.DescendantRemoving, function(descendant)
 				tracker.disks[descendant] = nil
+				tracker.spikes[descendant] = nil
 			end)
 		end
+
 		for part in pairs(tracker.disks) do
 			if part.Parent and part.Name == "WarningDisk" then
 				local diameter = math.max(part.Size.X, part.Size.Z)
@@ -6569,7 +6580,23 @@ function App:ViciousSpikes()
 				tracker.disks[part] = nil
 			end
 		end
+
+		for spike in pairs(tracker.spikes) do
+			if spike.Parent == particles and spike.Name == "Thorn" then
+				-- Keep the physical spike unsafe even after its WarningDisk is removed.
+				-- Use its X/Z footprint, not its tall Y dimension, for ground navigation.
+				local footprint = math.max(spike.Size.X, spike.Size.Z)
+				active[spike] = {
+					position = spike.Position,
+					radius = footprint * 0.5 + 3.5,
+					expires = now + 1.25,
+				}
+			else
+				tracker.spikes[spike] = nil
+			end
+		end
 	end
+
 	local hazards = {}
 	for part, warning in pairs(active) do
 		if now < warning.expires then
