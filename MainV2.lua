@@ -357,6 +357,6 @@ task.spawn(function()
                 end
             end
         end
-        task.wait(2)
+        task.wait(15)
     end
 end)
