@@ -6,7 +6,7 @@ local Workspace = game:GetService("Workspace")
 
 local CONFIG = {
     RoomKey = "bh_588365383_25d694b5723a498a9a214681",
-    RelayUrl = "http://127.0.0.1:8787", -- Must match Searcher RelayUrl
+    RelayUrl = "http://localhost:8787", -- Must match Searcher RelayUrl
     PlaceId = game.PlaceId,
     PollInterval = 6,
     MaxReportAge = 180,
