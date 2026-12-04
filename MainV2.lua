@@ -1,7 +1,7 @@
-getgenv()._bhMainRelease = "2.15.25"
+getgenv()._bhMainRelease = "2.15.31-pepper-jump-safe"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
--- Server changes reload the published BubbleHop build through the local boot loader.
--- No key system, external UI loader, generated dispatch loops, or developer telemetry.
+-- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
+-- No local/previous-build fallback is executed. No key system or external UI loader.
 
 local PLACE_ID = 1537690962
 if game.PlaceId ~= PLACE_ID then
@@ -26,6 +26,7 @@ for _, name in ipairs({
 	"Players",
 	"ReplicatedStorage",
 	"RunService",
+	"PathfindingService",
 	"TeleportService",
 	"HttpService",
 	"GuiService",
@@ -83,7 +84,18 @@ local QueueTeleport = queue_on_teleport
 	or (fluxus and fluxus.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local SOURCE_MARKER = "BUBBLEHOP_READABLE_BUILD_2"
-local ScriptOrigin = debug.info(1, "s")
+local CANONICAL_SOURCE_URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"
+
+-- This exact loader is queued after a server transfer. It never reads an arbitrary executor file.
+local TELEPORT_BOOTSTRAP = ([=[
+getgenv().queue = true
+local source = game:HttpGet(%q)
+local stamp = 'getgenv()._bhMainRelease = "'
+assert(type(source) == "string" and #source > 10000 and source:sub(1, #stamp) == stamp and source:find(%q, 1, true), "Rejected non-canonical BubbleHop source")
+local chunk, reason = loadstring(source)
+assert(type(chunk) == "function", reason or "BubbleHop source did not compile")
+chunk()
+]=]):format(CANONICAL_SOURCE_URL, SOURCE_MARKER)
 
 -- Pure helpers also form the boundary for configuration and persistence tests.
 local Logic = {}
@@ -743,7 +755,7 @@ function Logic.lootSkipped(icon)
 	return icon == "1472135114" or icon == "2028574353"
 end
 
-function Logic.tweenLoot(config, icon)
+function Logic.rareLootPriority(config, icon)
 	if not (config and config.fastrare) or Logic.lootSkipped(icon) then
 		return false
 	end
@@ -976,7 +988,7 @@ function Logic.atlasGraph(text)
 	return { nodes = nodes, grid = grid }
 end
 
--- Red Cannon flights from Atlas 1.2: seconds before opening the glider, then seconds of gliding.
+-- Timing for legitimate in-game cannon launches and their built-in glider landing mechanic.
 Logic.AtlasFlights = {
 	["20BeeGate"] = { 0.6, 5 },
 	["Badge Guild"] = { 0.95, 4.7 },
@@ -1095,7 +1107,9 @@ function Logic.atlasPlan(graph, starts, goal, target, options)
 			local point = nodes[id].point
 			for peer, mark in pairs(nodes[id].edges) do
 				local node = nodes[peer]
-				if node and not closed[peer] and not rejected[id .. ":" .. peer] and (mark ~= "G" or bees >= 35) then
+				if node and not closed[peer] and not rejected[id .. ":" .. peer]
+					and (mark ~= "G" or bees >= 35)
+					and (options.allowGlider == true or (mark ~= "X" and mark ~= "E" and mark ~= "F" and mark ~= "H")) then
 					local step
 					if mark == "S" then
 						step = options.shortcutCost and options.shortcutCost(graph.shortcuts[id .. ":" .. peer])
@@ -1125,11 +1139,10 @@ local Defaults = {
 	donthop = false,
 	nobackend = false,
 	movement = "Walk",
-	tween = 6,
-	walkspeedon = true,
-	walkspeed = 50,
+	walkspeedon = false,
+	walkspeed = 16,
 	walkdynamic = false,
-	walkmult = 1.5,
+	walkmult = 1,
 	clickrate = 0.05,
 	planters = false,
 	pl = {
@@ -1252,7 +1265,6 @@ local PerformanceOptions = {
 
 local Ranges = {
 	blessingminutes = { 1, 59 },
-	tween = { 6, _G.unlocktween and 40 or 12 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
 	clickrate = { 0.05, 2 },
@@ -1266,11 +1278,10 @@ local Ranges = {
 }
 local Choices = {
 	mode = { "vichop", "sprouts", "windy" },
-	movement = { "Tween", "Walk" },
-	-- Kill methods: Tween fights from a platform, Walk uses the Atlas method on the field.
-	viciousmethod = { "Tween", "Walk" },
-	windymethod = { "Tween", "Walk" },
-	crabmethod = { "Tween", "Walk" },
+	movement = { "Walk" },
+	viciousmethod = { "Walk" },
+	windymethod = { "Walk" },
+	crabmethod = { "Walk" },
 }
 local PlanterChoices = { preset = { "Blue", "Red", "White", "Custom" } }
 local PlanterPresets = {
@@ -1364,6 +1375,12 @@ function Logic.cleanConfig(config)
 			end
 		end
 	end
+	-- Old settings and remote presets cannot re-enable flight, tweening or speed boosts.
+	config.movement = "Walk"
+	config.viciousmethod, config.windymethod, config.crabmethod = "Walk", "Walk", "Walk"
+	config.walkspeedon, config.walkdynamic = false, false
+	config.walkspeed, config.walkmult = 16, 1
+	config.resetconvert = false
 	for key in pairs(config) do
 		if Defaults[key] == nil then
 			config[key] = nil
@@ -1468,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.25",
+	Version = "2.15.31-pepper-jump-safe",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -1502,7 +1519,7 @@ local App = {
 	Workers = {},
 	HttpWorkers = {},
 }
-App.ReleaseURL = nil
+App.ReleaseURL = CANONICAL_SOURCE_URL
 
 -- Atlas 1.2 walking graph, compacted. Each row is one node: an optional "+gap" to its ID (default +1),
 -- its X, Y, Z offset from the previous node, then links as ID offsets. A bare offset is a two-way walk,
@@ -4400,6 +4417,11 @@ function App:ResetBackendSession()
 end
 
 function App:SetOption(key, value, deferSave)
+	if key == "movement" or key == "tween" or key == "walkspeedon" or key == "walkspeed"
+		or key == "walkdynamic" or key == "walkmult" or key == "viciousmethod"
+		or key == "windymethod" or key == "crabmethod" or key == "resetconvert" then
+		return false
+	end
 	local default = Defaults[key]
 	if default == nil then
 		return false
@@ -4444,6 +4466,9 @@ function App:SetOption(key, value, deferSave)
 	self.Config[key] = value
 	if key == "planters" then
 		self.NextPlanterCheck = 0
+		if not value then
+			self.PendingPlanterLoot = nil
+		end
 	end
 	if otherWalkMode and value then
 		self.Config[otherWalkMode] = false
@@ -4526,7 +4551,8 @@ end
 function App:ApplyPendingRoom()
 	local room = self.PendingRoom
 	if not room or self.Hopping or self.TaskThread or self.ActiveTask or self.ActiveSprout
-		or self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot or self.PendingPlanterLoot
+		or self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot
+		or (self.Config.planters and self.PendingPlanterLoot)
 		or self.BlessingOwnChallenge then
 		return false
 	end
@@ -4640,10 +4666,10 @@ Logic.PresetKeeps = {
 --   hopvic/hopsprouts/hopwindy: one visit checks every target, so taking all of them costs no extra hops.
 --   windymax 15 (Solo 10): high Windy levels kill weaker mains; a main alone has no searcher to re-find it.
 --   vicmin/vicmax 1-12, giftedonly off: every Vicious level gives Stingers.
---   Tween kill methods: the platform fights are the tested, no-damage method for Vicious, Windy and Crab.
+--   Legacy platform combat methods are disabled; all three fights use ground movement.
 --   mondo and bosses on, Baby Love on: they run only between reports (2.13.1 order) and Baby Love speeds
 --   King Beetle and Tunnel Bear.
---   farmprecise, fastrare: precise targets speed kills and pops; tweening to rare drops saves seconds.
+--   farmprecise, fastrare: precise targets speed kills and pops; selected drops receive walking priority.
 --   autooil: maintain Oil during the selected tasks once the existing buff expires.
 --   resetconvert off: respawning at the hive is not yet checked on a live account.
 --   All sprout rarities: a reported sprout is worth popping at any rarity.
@@ -4651,7 +4677,7 @@ Logic.PresetKeeps = {
 --   Planters on with the Red nectar order (planterPreset keeps any nectar the user switched off).
 --   preferlow, maxplayers 5 (Searchers 6): emptier servers mean less competition for targets; with
 --   searchers the target server is already chosen, so allow full ones.
---   Tween movement at speed 6: the script default. Vicious Bee on foot: from the Tween platform the bee often
+--   Ground movement is used throughout. Vicious Bee is approached on foot so the bee often
 --   fights another player and the kill pays no Stingers (Walk got 2.5x the Stingers in a user's comparison).
 -- "Stingers only": the Searchers preset with everything that is not a Vicious Bee switched off. Mondo reports
 -- outrank Vicious ones, a sprout in the current server is farmed first (up to 20 minutes), and bosses, Windy,
@@ -4667,7 +4693,8 @@ function Logic.accountPreset(name, currentPlanters)
 		hopvic = true, hopsprouts = true, hopwindy = true,
 		donthop = searchers, autoresume = true, preferlow = true,
 		maxplayers = searchers and 6 or 5, seenmins = 30,
-		movement = "Walk", tween = 6,
+		movement = "Walk",
+		walkspeedon = false, walkspeed = 16, walkdynamic = false, walkmult = 1,
 		vicmin = 1, vicmax = 12, giftedonly = false,
 		windymin = 1, windymax = searchers and 15 or 10, windywait = 30,
 		viciousmethod = "Walk", windymethod = "Walk", crabmethod = "Walk",
@@ -4890,7 +4917,7 @@ function App:RejoinStuck(generation)
 	self:SetStatus("Stuck loading. Rejoining")
 	self:Log("Stuck on Bee Swarm's loading screen; rejoining " .. (tries == 0 and "this server" or "another server"))
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -4919,7 +4946,7 @@ function App:RejoinFailedStartup()
 	end
 	self:Write(path, { n = tries + 1, at = now })
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -5142,19 +5169,10 @@ function App:CancelMovement()
 		self.MovementObjects = nil
 	end
 	self:RestoreCollision()
-	if self.FlightHumanoid then
-		local humanoid = self.FlightHumanoid
-		self.FlightHumanoid = nil
-		if humanoid.Parent and humanoid.Health > 0 then
-			pcall(function()
-				humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-			end)
-		end
-	end
 	local _, humanoid, root = self:Character()
 	if root then
 		humanoid:MoveTo(root.Position)
-		root.AssemblyLinearVelocity = Vector3.zero
+		humanoid:Move(Vector3.zero, false)
 	end
 end
 
@@ -5289,7 +5307,7 @@ local function moveContext(move)
 	return move.humanoid, move.root, move.frame, move.alive, move.flat
 end
 
--- Route step "S": fire the toy, then fly (pause, open the glider, glide) or wait for the Mountain Top landing.
+-- Route step "S": walk onto and activate the in-game toy/cannon, then use its normal launch/glider mechanic.
 -- Returns true to go on, false when the walk ended, nil when the toy failed (the caller rejects the link).
 function App:AtlasToyStep(move, step, point)
 	local humanoid, _, frame, alive, flat = moveContext(move)
@@ -5336,6 +5354,13 @@ end
 function App:AtlasWalkStep(move, route, index, point, mark)
 	local humanoid, root, frame, alive, flat = moveContext(move)
 	local land, pause = move.land, move.pause
+
+	-- Atlas J/K links are jumps between two known graph nodes. The previous version fired
+	-- Jump immediately while the avatar was still carrying movement momentum from the prior
+	-- waypoint. On tight platforms (notably the last approach into Pepper Patch), that made
+	-- the avatar cut the corner and leave the platform before the jump direction had settled.
+	-- Stop, settle, align to the graph edge, then perform one deliberate jump while holding
+	-- that same edge direction. No position/CFrame changes or physics forces are used.
 	if mark == "J" or mark == "K" then
 		if mark == "K" and humanoid.WalkSpeed > 55 and not pause(0.1) then
 			return false
@@ -5343,10 +5368,90 @@ function App:AtlasWalkStep(move, route, index, point, mark)
 		if not land() then
 			return false
 		end
-		if flat(point).Magnitude > 4 or math.abs(root.Position.Y - point.Y) > 2 then
-			humanoid.Jump = true
+
+		humanoid:Move(Vector3.zero, false)
+		if not pause(0.12) or not land() then
+			return false
 		end
+		local groundDeadline = os.clock() + 0.75
+		while alive() and humanoid.FloorMaterial == Enum.Material.Air and os.clock() < groundDeadline do
+			frame:Wait()
+		end
+		if not alive() then
+			return false
+		elseif humanoid.FloorMaterial == Enum.Material.Air then
+			-- Do not initiate the jump while already stepping/falling off the launch platform.
+			return nil
+		end
+
+		local direction
+		local previousStep = route[index - 1]
+		if previousStep and previousStep.point then
+			local edge = Vector3.new(
+				point.X - previousStep.point.X,
+				0,
+				point.Z - previousStep.point.Z
+			)
+			if edge.Magnitude > 0.5 then
+				direction = edge.Unit
+			end
+		end
+		if not direction then
+			local offset = flat(point)
+			if offset.Magnitude < 0.1 then
+				return true
+			end
+			direction = offset.Unit
+		end
+
+		-- Give the Humanoid one frame to face the outgoing edge before the jump pulse.
+		if not alive() then
+			return false
+		end
+		humanoid:Move(direction, false)
+		frame:Wait()
+		if not alive() then
+			humanoid:Move(Vector3.zero, false)
+			return false
+		end
+		if not (humanoid.FloorMaterial == Enum.Material.Air) then
+			humanoid.Jump = true
+			frame:Wait()
+			humanoid.Jump = false
+		end
+
+		local started = os.clock()
+		local distance = flat(point).Magnitude
+		local limit = started + math.clamp(distance / math.max(12, humanoid.WalkSpeed) * 2.5 + 2, 3, 8)
+		local bestDistance, lastProgress = distance, started
+		while alive() and flat(point).Magnitude > 3.5 and os.clock() < limit do
+			-- Keep the direction of this authored jump edge during the jump. Re-aiming at
+			-- the target every frame can cause an abrupt mid-air turn at narrow platforms.
+			humanoid:Move(direction, false)
+			frame:Wait()
+			local currentDistance = flat(point).Magnitude
+			if currentDistance < bestDistance - 0.15 then
+				bestDistance, lastProgress = currentDistance, os.clock()
+			elseif os.clock() - lastProgress > 1.5 then
+				humanoid:Move(Vector3.zero, false)
+				return nil
+			end
+		end
+		humanoid:Move(Vector3.zero, false)
+		if not alive() then
+			return false
+		end
+		if flat(point).Magnitude > 4.5 then
+			return nil
+		end
+		if not land() then
+			return false
+		end
+		-- Landing momentum can carry the avatar beyond the platform edge; only accept this
+		-- graph node if the character is still close after the jump has actually finished.
+		return flat(point).Magnitude <= 5
 	end
+
 	local startY, previous, stalled = root.Position.Y, root.Position, 0
 	local started = os.clock()
 	local limit = started + flat(point).Magnitude / math.max(16, humanoid.WalkSpeed) + 3
@@ -5419,34 +5524,52 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 		end
 		return alive()
 	end
-	-- Steers toward a point for a fixed time or until within four studs.
+	-- Steers toward a point for a fixed time or until within four studs. For multi-jump
+	-- links, issue at most one jump per grounded cycle; setting Jump=true every render frame
+	-- can queue another jump the instant the avatar lands and throw it off a narrow platform.
 	local function steer(point, seconds, jumpWhenOff)
 		local limit = os.clock() + seconds
+		local wasAirborne = airborne()
+		local jumpedThisGrounding = false
 		while alive() and os.clock() < limit do
 			local offset = flat(point)
 			if offset.Magnitude < 4 then
 				return true
 			end
 			if jumpWhenOff and math.abs(root.Position.Y - point.Y) > 2 then
-				humanoid.Jump = true
+				local inAir = airborne()
+				if inAir then
+					wasAirborne = true
+				elseif wasAirborne then
+					wasAirborne = false
+					jumpedThisGrounding = false
+				end
+				if not inAir and humanoid.FloorMaterial ~= Enum.Material.Air and not jumpedThisGrounding then
+					humanoid:Move(Vector3.zero, false)
+					frame:Wait()
+					if not alive() then
+						return false
+					end
+					local aligned = flat(point)
+					if aligned.Magnitude > 0.1 then
+						humanoid:Move(aligned.Unit, false)
+						frame:Wait()
+						if alive() and not airborne() and humanoid.FloorMaterial ~= Enum.Material.Air then
+							humanoid.Jump = true
+							frame:Wait()
+							humanoid.Jump = false
+							jumpedThisGrounding = true
+						end
+					end
+				else
+					humanoid:Move(offset.Unit, false)
+				end
+			else
+				humanoid:Move(offset.Unit, false)
 			end
-			humanoid:Move(offset.Unit, false)
 			frame:Wait()
 		end
 		return alive()
-	end
-	local function glider()
-		local limit = os.clock() + 1
-		while alive() and os.clock() < limit do
-			if humanoid.Parent and humanoid.Parent:FindFirstChild("Glider") then
-				return true
-			end
-			humanoid.Jump = true
-			frame:Wait()
-			humanoid.Jump = false
-			frame:Wait()
-		end
-		return nil
 	end
 	-- Glide toward a point, then close the glider and land.
 	local function glide(target, seconds)
@@ -5474,21 +5597,8 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 				return nil, key
 			end
 		elseif mark == "X" or mark == "E" or mark == "F" or mark == "H" then
-			if mark == "F" and not steer(Vector3.new(-340, 132, -378), 5) then
-				return false
-			end
-			if mark ~= "X" then
-				-- Atlas faces this jump with shift lock and a fixed camera; face the same way directly.
-				local facing = mark == "E" and Vector3.new(0, 0, -1) or Vector3.new(0, 0, 1)
-				root.CFrame = CFrame.lookAt(root.Position, root.Position + facing)
-			end
-			if not pause(0.3) or not glider() or not glide(point, mark == "X" and 2.6 or 0.8) then
-				humanoid:Move(Vector3.zero, false)
-				if not alive() then
-					return false
-				end
-				return nil, key
-			end
+			-- Non-toy aerial shortcuts are never followed; recalculate a ground/cannon route instead.
+			return nil, key
 		elseif mark == "D" then
 			if not pause(0.5) or not land() then
 				return false
@@ -5576,70 +5686,202 @@ function App:AtlasWalk(target, generation, serial, interrupt)
 	return false
 end
 
--- Shared waypoint mover. The legacy fly/speed arguments remain for callers, but movement is always pathfinding.
-function App:MoveTo(position, generation, fly, speed, interrupt)
-	if not self:IsRunning(generation) or (interrupt and interrupt()) then
+-- Ordinary ground navigation through Roblox PathfindingService and Humanoid:MoveTo.
+function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
+	if typeof(position) ~= "Vector3" or not self:IsRunning(generation) or (interrupt and interrupt()) then
+		self.LastPathFailure = "invalid destination or movement was cancelled"
 		return false
 	end
 	local character, humanoid, root = self:WaitCharacter(generation)
-	if not root or not position or not self:IsRunning(generation) then
+	if not root or not character or not self:IsRunning(generation) then
+		self.LastPathFailure = "character is not available"
 		return false
 	end
+	self.LastPathFailure = nil
 	self:CancelMovement()
 	local serial = self.MovementSerial
-	local distance = (root.Position - position).Magnitude
-	if distance < 2 then
-		return true
-	end
-	-- Plain pathfinding only: no tweening, flying, teleporting or resetting.
-	local PathfindingService = game:GetService("PathfindingService")
+	local acceptedRadius = radius or 4
+	local attempts = maxAttempts or 3
+	local pathService = Services.PathfindingService
+
 	local function alive()
 		return self:IsRunning(generation)
 			and self.MovementSerial == serial
 			and root.Parent ~= nil
+			and humanoid.Parent ~= nil
 			and humanoid.Health > 0
-			and not (interrupt and interrupt())
+			and (not interrupt or not interrupt())
 	end
-	local deadline = os.clock() + math.max(30, distance / math.max(16, humanoid.WalkSpeed) * 3 + 15)
-	while alive() and (root.Position - position).Magnitude > 5 and os.clock() < deadline do
-		local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
-		local ok = pcall(path.ComputeAsync, path, root.Position, position)
-		if ok and path.Status == Enum.PathStatus.Success then
-			for _, waypoint in ipairs(path:GetWaypoints()) do
-				if not alive() or os.clock() >= deadline then
+
+	if (root.Position - position).Magnitude <= acceptedRadius then
+		return true
+	end
+
+	for attempt = 1, attempts do
+		if not alive() then
+			break
+		end
+
+		local path = pathService:CreatePath({
+			AgentRadius = 2,
+			AgentHeight = 5,
+			AgentCanJump = true,
+			AgentCanClimb = true,
+			WaypointSpacing = 5,
+		})
+		local computed, computeError = pcall(function()
+			path:ComputeAsync(root.Position, position)
+		end)
+		if not computed then
+			self.LastPathFailure = "path computation error: " .. tostring(computeError)
+		elseif path.Status ~= Enum.PathStatus.Success then
+			self.LastPathFailure = "PathfindingService returned " .. tostring(path.Status)
+		end
+
+		if computed and path.Status == Enum.PathStatus.Success then
+			local waypoints = path:GetWaypoints()
+			local blockedAt = nil
+			local blockedConnection = path.Blocked:Connect(function(waypointIndex)
+				blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
+			end)
+			local complete = true
+
+			for index, waypoint in ipairs(waypoints) do
+				if not alive() then
+					complete = false
 					break
+				end
+				local waypointRadius = index == #waypoints and acceptedRadius or 3
+				if (root.Position - waypoint.Position).Magnitude <= waypointRadius then
+					continue
 				end
 				if waypoint.Action == Enum.PathWaypointAction.Jump then
 					humanoid.Jump = true
 				end
 				humanoid:MoveTo(waypoint.Position)
-				local waypointDeadline = os.clock() + 3
-				while alive() and os.clock() < waypointDeadline do
-					local left = root.Position - waypoint.Position
-					if Vector3.new(left.X, 0, left.Z).Magnitude < 4 then
+
+				local distance = (root.Position - waypoint.Position).Magnitude
+				-- Do not abandon a waypoint after three seconds. On crowded or uneven hive approaches,
+				-- the avatar may make progress more slowly than the nominal WalkSpeed predicts.
+				local travelSpeed = math.max(4, humanoid.WalkSpeed)
+				local startedAt = os.clock()
+				local deadline = startedAt + math.clamp(distance / travelSpeed * 3 + 6, 8, 20)
+				local lastProgressAt, bestDistance = startedAt, distance
+				local stalled = false
+				while alive()
+					and (root.Position - waypoint.Position).Magnitude > waypointRadius
+					and os.clock() < deadline
+					and not (blockedAt and blockedAt <= index)
+				do
+					local currentDistance = (root.Position - waypoint.Position).Magnitude
+					if currentDistance < bestDistance - 0.2 then
+						bestDistance = currentDistance
+						lastProgressAt = os.clock()
+					elseif os.clock() - lastProgressAt >= 7 then
+						stalled = true
 						break
 					end
 					task.wait(0.05)
 				end
-				if (root.Position - position).Magnitude <= 5 then
-					break
-				end
-				-- Did not reach the waypoint in time: compute a fresh path from here.
-				local left = root.Position - waypoint.Position
-				if Vector3.new(left.X, 0, left.Z).Magnitude >= 4 then
+
+				if not alive()
+					or stalled
+					or (blockedAt and blockedAt <= index)
+					or (root.Position - waypoint.Position).Magnitude > waypointRadius + 2
+				then
+					if stalled then
+						self.LastPathFailure = ("no movement progress at waypoint %d/%d"):format(index, #waypoints)
+					elseif blockedAt and blockedAt <= index then
+						self.LastPathFailure = ("path blocked at waypoint %d"):format(index)
+					elseif alive() then
+						self.LastPathFailure = ("waypoint %d was not reached"):format(index)
+					else
+						self.LastPathFailure = "movement was cancelled or the character changed"
+					end
+					complete = false
 					break
 				end
 			end
-		else
-			-- No direct-movement fallback: retry path computation instead of walking through obstacles.
-			task.wait(0.35)
+			blockedConnection:Disconnect()
+
+			if complete and alive() and (root.Position - position).Magnitude <= acceptedRadius then
+				if self.MovementSerial == serial then
+					self:CancelMovement()
+				end
+				return true
+			end
+		end
+
+		if attempt < attempts and alive() then
+			task.wait(0.2)
 		end
 	end
-	local arrived = alive() and (root.Position - position).Magnitude <= 6
+
+	local arrived = self:IsRunning(generation)
+		and self.MovementSerial == serial
+		and root.Parent ~= nil
+		and humanoid.Health > 0
+		and (root.Position - position).Magnitude <= acceptedRadius
+		and not (interrupt and interrupt())
 	if self.MovementSerial == serial then
 		self:CancelMovement()
 	end
+	if not arrived and not self.LastPathFailure then
+		self.LastPathFailure = "no usable path was completed"
+	end
 	return arrived
+end
+
+function App:MoveTo(position, generation, interrupt, arrivalRadius, preferNativePathfinding)
+	if not self:IsRunning(generation) or (interrupt and interrupt()) then
+		return false
+	end
+	local _, _, root = self:WaitCharacter(generation)
+	if not root or typeof(position) ~= "Vector3" then
+		return false
+	end
+	arrivalRadius = math.max(1, tonumber(arrivalRadius) or 4)
+	if (root.Position - position).Magnitude <= arrivalRadius then
+		return true
+	end
+
+	-- Hive claiming prioritizes Roblox's native pathfinder. If the navmesh cannot reach the
+	-- hive approach, the map graph is the fallback and may use a real in-game cannon.
+	local pathAttempts = preferNativePathfinding and 1 or 3
+	if preferNativePathfinding then
+		if self:PathfindTo(position, generation, arrivalRadius, interrupt, pathAttempts) then
+			return true
+		end
+		if not self:IsRunning(generation) or (interrupt and interrupt()) then
+			return false
+		end
+		local _, _, currentRoot = self:Character()
+		if not currentRoot then
+			return false
+		end
+		self:Log("Native pathfinding could not reach the hive approach; trying the in-game walking route")
+	end
+
+	-- Prefer the existing in-game route graph for long trips so official cannons and other
+	-- ordinary in-game toys remain usable. Non-toy aerial shortcuts stay filtered out.
+	if self.Config.movement == "Walk" then
+		local offset = position - root.Position
+		if Vector3.new(offset.X, 0, offset.Z).Magnitude >= 32 or math.abs(offset.Y) >= 7 then
+			self:CancelMovement()
+			local serial = self.MovementSerial
+			if self:AtlasWalk(position, generation, serial, interrupt) then
+				self.LastPathFailure = nil
+				return true
+			end
+			if not self:IsRunning(generation) or self.MovementSerial ~= serial or (interrupt and interrupt()) then
+				return false
+			end
+		end
+	end
+
+	-- Movement uses ordinary Humanoid controls and Roblox pathfinding. Callers such as hive
+	-- claiming can request a smaller arrival radius so the final interaction check is reliable.
+	return self:PathfindTo(position, generation, arrivalRadius, interrupt, pathAttempts)
 end
 
 function App:BossAlive(character, generation)
@@ -5698,8 +5940,6 @@ function App:WalkBossPoint(position, generation, radius, character, interrupt, c
 	end
 	if self.MovementSerial == serial and (not continuous or not arrived) then
 		humanoid:Move(Vector3.zero, false)
-		local velocity = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
 	end
 	return arrived and self:BossAlive(character, generation)
 end
@@ -5781,34 +6021,176 @@ function App:ClaimHive(generation)
 	if self:OwnHive() then
 		return true
 	end
-	self:SetStatus("Claiming hive")
+	self:SetStatus("Finding the nearest available hive")
 	local platforms = workspace:FindFirstChild("HivePlatforms")
-	for attempt = 1, 3 do
-		for _, hive in ipairs(platforms and platforms:GetChildren() or {}) do
+	local loadDeadline = os.clock() + 10
+	while not platforms and self:IsRunning(generation) and os.clock() < loadDeadline do
+		task.wait(0.25)
+		platforms = workspace:FindFirstChild("HivePlatforms")
+	end
+	if not platforms then
+		self:SetStatus("Hive platforms have not loaded")
+		return false
+	end
+
+	local _, _, initialRoot = self:WaitCharacter(generation)
+	if not initialRoot then
+		self:SetStatus("Waiting for character before claiming hive")
+		return false
+	end
+
+	local candidates = {}
+	for _, hive in ipairs(platforms:GetChildren()) do
+		local owner = hive:FindFirstChild("PlayerRef")
+		local reference = hive:FindFirstChild("Hive")
+		local platform = hive:FindFirstChild("Platform")
+		local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
+		if owner and owner.Value == nil and platform and platform:IsA("BasePart") and id and id.Value ~= nil then
+			candidates[#candidates + 1] = {
+				hive = hive,
+				owner = owner,
+				platform = platform,
+				id = id,
+				distance = (initialRoot.Position - platform.Position).Magnitude,
+			}
+		end
+	end
+	table.sort(candidates, function(a, b)
+		return a.distance < b.distance
+	end)
+
+	if #candidates == 0 then
+		self:SetStatus("No unclaimed hive is currently available")
+		return false
+	end
+
+	local function horizontalDistance(root, platform)
+		return Vector3.new(root.Position.X - platform.Position.X, 0, root.Position.Z - platform.Position.Z).Magnitude
+	end
+
+	local function claimIfClose(candidate)
+		local _, _, root = self:Character()
+		if not root or horizontalDistance(root, candidate.platform) > 9 then
+			return false
+		end
+		for attempt = 1, 5 do
 			if not self:IsRunning(generation) then
 				return false
 			end
-			local owner, reference = hive:FindFirstChild("PlayerRef"), hive:FindFirstChild("Hive")
-			local platform = hive:FindFirstChild("Platform")
-			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
-			if owner and not owner.Value and platform and id then
-				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, true) then
-					for _ = 1, 3 do
-						if not self:IsRunning(generation) then
-							return false
-						end
-						self:Remote("ClaimHive", id.Value)
-						task.wait(0.3)
-						if self:OwnHive() then
-							return true
-						end
-					end
+			if self:OwnHive() then
+				return true
+			end
+			if candidate.owner.Value ~= nil then
+				self:Log("That hive was claimed by another player")
+				return false
+			end
+
+			local sent, result = self:Remote("ClaimHive", candidate.id.Value)
+			if not sent then
+				self:Log("Hive claim request failed: " .. tostring(result))
+				return false
+			end
+			local deadline = os.clock() + 0.7
+			repeat
+				if self:OwnHive() then
+					self:SetStatus("Hive claimed")
+					return true
 				end
+				if candidate.owner.Value ~= nil then
+					break
+				end
+				task.wait(0.1)
+			until not self:IsRunning(generation) or os.clock() >= deadline
+		end
+		local claimed = self:OwnHive() ~= nil
+		if not claimed then
+			self:Log("Hive claim requests were sent, but the server did not assign this hive")
+		end
+		return claimed
+	end
+
+	for _, candidate in ipairs(candidates) do
+		if not self:IsRunning(generation) then
+			return false
+		end
+		if self:OwnHive() then
+			return true
+		end
+		if candidate.owner.Value ~= nil or not candidate.platform.Parent then
+			continue
+		end
+
+		local _, _, root = self:Character()
+		if not root then
+			return false
+		end
+		local platform = candidate.platform
+		local towardPlayer = Vector3.new(
+			root.Position.X - platform.Position.X,
+			0,
+			root.Position.Z - platform.Position.Z
+		)
+		if towardPlayer.Magnitude < 0.1 then
+			towardPlayer = Vector3.new(platform.CFrame.LookVector.X, 0, platform.CFrame.LookVector.Z)
+		end
+		if towardPlayer.Magnitude < 0.1 then
+			towardPlayer = Vector3.new(0, 0, -1)
+		end
+		towardPlayer = towardPlayer.Unit
+		local side = Vector3.new(-towardPlayer.Z, 0, towardPlayer.X)
+
+		-- Try the player's side first, then the two sides and the far side. A single target
+		-- can be blocked by a hive model, decoration or an awkward navmesh edge.
+		local directions = { towardPlayer, side, -side, -towardPlayer }
+		local approachRadius = math.min(math.max(platform.Size.X, platform.Size.Z) * 0.5, 5.5)
+		approachRadius = math.max(4.5, approachRadius)
+
+		for directionIndex, direction in ipairs(directions) do
+			if not self:IsRunning(generation) or candidate.owner.Value ~= nil then
+				break
+			end
+			local _, _, currentRoot = self:Character()
+			if not currentRoot then
+				return false
+			end
+			if horizontalDistance(currentRoot, platform) <= 9 and claimIfClose(candidate) then
+				return true
+			end
+
+			-- Keep the target on the avatar's current floor plane. Platform.Position is the
+			-- part's centre, not necessarily a valid pathfinding waypoint height.
+			local approach = Vector3.new(
+				platform.Position.X + direction.X * approachRadius,
+				currentRoot.Position.Y,
+				platform.Position.Z + direction.Z * approachRadius
+			)
+			self:SetStatus(("Walking to nearest hive (%d studs, route %d/4)"):format(
+				math.floor((currentRoot.Position - approach).Magnitude), directionIndex
+			))
+			self.LastPathFailure = nil
+
+			-- MoveTo uses the map walking graph for long distances, which can route through
+			-- actual in-game cannons, then falls back to Roblox PathfindingService/Humanoid:MoveTo.
+			local reached = self:MoveTo(approach, generation, nil, 2.5, true)
+			local _, _, arrivedRoot = self:Character()
+			if arrivedRoot and horizontalDistance(arrivedRoot, platform) <= 9 then
+				if claimIfClose(candidate) then
+					self:SetStatus("Hive claimed")
+					return true
+				end
+			elseif not reached then
+				local reason = self.LastPathFailure or "walking route did not reach the approach point"
+				self:Log("Hive approach route " .. directionIndex .. " failed: " .. tostring(reason))
 			end
 		end
-		task.wait(0.5)
 	end
-	return self:OwnHive() ~= nil
+
+	if self:OwnHive() then
+		self:SetStatus("Hive claimed")
+		return true
+	end
+	self:SetStatus("Could not reach or claim an available hive; check the log for route details")
+	return false
 end
 
 function App:MonsterLevel(monster)
@@ -5872,25 +6254,6 @@ function App:FindVicious(expectedField, unfiltered)
 	end
 	local thorn, thornField = self:FindViciousThorn(bestField)
 	return best, bestField or thornField, bestLevel, bestGifted, thorn
-end
-
-function App:DestroyPlatform()
-	if self.Platform then
-		self.Platform:Destroy()
-		self.Platform = nil
-	end
-end
-
-function App:CreatePlatform(field, height, position)
-	self:DestroyPlatform()
-	local platform = Instance.new("Part")
-	platform.Name = "BubbleHopPlatform"
-	platform.Anchored, platform.CanCollide, platform.Transparency = true, true, 1
-	platform.Size = Vector3.new(field.Size.X + 20, 1, field.Size.Z + 20)
-	platform.Position = position or field.Position + Vector3.new(0, height or 20, 0)
-	platform.Parent = workspace
-	self.Platform = platform
-	return platform
 end
 
 function App:Webhook(payload)
@@ -6096,37 +6459,6 @@ function App:Report(scheduled)
 	return ok and sent or false
 end
 
-function App:ViciousPosition(position, platform, root, monster)
-	local hazards = self:Hazards(nil, monster)
-	local best, distance
-	local escaping = not self:SafePosition(root.Position, nil, hazards)
-	for i = 0, 8 do
-		local angle = i * math.pi / 4
-		local radius = i == 0 and 0 or 20
-		local point = Vector3.new(
-			position.X + math.cos(angle) * radius,
-			platform.Position.Y + 3,
-			position.Z + math.sin(angle) * radius
-		)
-		local localPoint = platform.CFrame:PointToObjectSpace(point)
-		if
-			math.abs(localPoint.X) < platform.Size.X / 2 - 2
-			and math.abs(localPoint.Z) < platform.Size.Z / 2 - 2
-			and self:SafePosition(point, nil, hazards)
-			and (escaping or self:FieldPathSafe(root.Position, point, hazards))
-		then
-			if i == 0 then
-				return point
-			end
-			local d = (root.Position - point).Magnitude
-			if not distance or d < distance then
-				best, distance = point, d
-			end
-		end
-	end
-	return best
-end
-
 -- Atlas keeps the disk's position unsafe briefly after the warning part disappears.
 function App:ViciousSpikes()
 	local now = os.clock()
@@ -6192,7 +6524,7 @@ function App:ApproachViciousField(field, generation, near)
 			best, distance = point, d
 		end
 	end
-	return best ~= nil and self:MoveTo(best, generation, false, nil, function()
+	return best ~= nil and self:MoveTo(best, generation, function()
 		return not self:SafePosition(best, nil, self:ViciousSpikes())
 	end)
 end
@@ -6307,7 +6639,7 @@ function App:EngageVicious(monster, position, generation, character)
 	return false
 end
 
--- From the Tween platform, 20 studs over the field, a Vicious Bee that picks another player never comes to
+-- From an elevated combat platform, a Vicious Bee that picks another player may not come to
 -- this one, so its bees never fight it and the kill pays no Stingers (Walk got 2.5x the Stingers in a
 -- user's 12 h / 6 h comparison). After this long without being its target, the fight finishes on foot.
 local VICIOUS_UNTARGETED_SECONDS = 4
@@ -6358,11 +6690,10 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	self:ReconcileStingers()
 	local before = table.clone(self:Inventory(true))
 	local startStingers = tonumber(before.Stinger) or 0
-	local walk = self.Config.viciousmethod == "Walk"
-	self:SetStatus((walk and "Going to Vicious Bee at " or "Flying to Vicious Bee at ") .. field.Name)
+	self:SetStatus("Going to Vicious Bee at " .. field.Name)
 	local marker = thorn and thorn.Parent and self:Position(thorn)
 	local approach = marker and marker + Vector3.new(0, 2, 0) or self:Position(monster)
-	if walk and marker then
+	if marker then
 		-- Atlas waits just beside the thorn, not on top of it.
 		approach = marker + Vector3.new(0, 0, 5)
 	end
@@ -6370,13 +6701,13 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		return false
 	end
 	local arrived
-	if walk and monster then
+	if monster then
 		arrived = self:ApproachViciousField(field, generation, self:Position(monster))
 	else
-		arrived = self:MoveTo(approach, generation, not walk)
+		arrived = self:MoveTo(approach, generation)
 	end
 	-- Touching the thorn can consume it before the final waypoint is reached.
-	if not arrived and not (walk and not monster and thorn and not thorn.Parent) then
+	if not arrived and not (not monster and thorn and not thorn.Parent) then
 		return false
 	end
 	if not monster then
@@ -6407,8 +6738,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	if not humanoid or not self:IsRunning(generation) then
 		return false
 	end
-	local platform = not walk and self:CreatePlatform(field, 20)
-	self:SetStatus((walk and "Fighting vic on foot at " or "Attacking vic at ") .. field.Name)
+	self:SetStatus("Fighting Vicious Bee on foot at " .. field.Name)
 	local started, lastHiveCheck = os.clock(), os.clock()
 	local recovering, targetedAt, engaging = false, os.clock(), false
 	local seenTarget, knowsTarget = false, false -- was this player ever the bee's target; can the game tell us
@@ -6420,7 +6750,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 				break
 			end
 			targetedAt = os.clock()
-			if walk and not self:ApproachViciousField(field, generation, self:Position(monster)) then
+			if not self:ApproachViciousField(field, generation, self:Position(monster)) then
 				break
 			end
 			continue
@@ -6442,7 +6772,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 			targetedAt = os.clock()
 		end
 		seenTarget, knowsTarget = seenTarget or targeted == true, knowsTarget or targeted ~= nil
-		if walk and targeted == false and not recovering and os.clock() - targetedAt >= VICIOUS_ENGAGE_SECONDS then
+		if targeted == false and not recovering and os.clock() - targetedAt >= VICIOUS_ENGAGE_SECONDS then
 			if not engaging then
 				engaging = true
 				self:Log("The Vicious Bee is out of reach; walking up to it so the fight pays Stingers")
@@ -6453,32 +6783,8 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		elseif targeted then
 			engaging = false
 		end
-		if not walk then
-			if targeted == false and os.clock() - targetedAt >= VICIOUS_UNTARGETED_SECONDS then
-				self:Log("The Vicious Bee is fighting someone else; finishing it on foot so it pays Stingers")
-				self:SetStatus("Fighting vic on foot at " .. field.Name)
-				self:DestroyPlatform()
-				walk, platform = true, nil
-				targetedAt = os.clock()
-				if not self:ApproachViciousField(field, generation, self:Position(monster)) then
-					break
-				end
-				continue
-			end
-		end
-		if walk then
-			recovering = self:ViciousWalkStep(field, generation, monster, humanoid, myHumanoid, position, recovering)
-		else
-			local safe = self:ViciousPosition(position, platform, root, monster)
-			if math.abs(root.Position.Y - (platform.Position.Y + 3)) > 5 then
-				self:MoveTo(safe or Vector3.new(position.X, platform.Position.Y + 3, position.Z), generation, true)
-			else
-				myHumanoid:MoveTo(safe or root.Position)
-			end
-			task.wait(0.12)
-		end
+		recovering = self:ViciousWalkStep(field, generation, monster, humanoid, myHumanoid, position, recovering)
 	end
-	self:DestroyPlatform()
 	if not self:IsRunning(generation) then
 		return false
 	end
@@ -6600,15 +6906,11 @@ function App:GoToField(field, generation, interrupt)
 	if self:Field(root.Position) == field and math.abs(root.Position.Y - field.Position.Y) < 12 then
 		return true
 	end
-	return self:MoveTo(field.Position + Vector3.new(0, 3, 0), generation, nil, nil, interrupt)
+	return self:MoveTo(field.Position + Vector3.new(0, 3, 0), generation, interrupt)
 end
 
--- Sprinklers go in the centre of the sprout's field (owner request): the first exactly at the centre, any others in a
--- tight ring around it. The game places a sprinkler where the player stands (PlayerActivesCommand "Sprinkler Builder",
--- checked live: it appears in workspace.Gadgets at that spot). Walking there used to fail when the sprout itself
--- sat near the middle, and the field was then marked done with nothing placed, so the move is a direct flight, the
--- field is only marked once something was placed, and only the field holding the sprinklers counts (placing in
--- another field moves them).
+-- Sprinklers go in the centre of the sprout's field: the first at the centre, any others in a tight ring.
+-- The game places a sprinkler where the player stands; travel to each spot uses normal walking/pathfinding.
 local SPRINKLER_COUNTS = {
 	["Basic Sprinkler"] = 1,
 	["Silver Soakers"] = 2,
@@ -6640,7 +6942,7 @@ function App:PlaceSprinklers(field, generation, interrupt)
 		if not self:IsRunning(generation) or (interrupt and interrupt()) or not self:GoToField(field, generation) then
 			break
 		end
-		self:MoveTo(spot, generation, true, nil, interrupt)
+		self:MoveTo(spot, generation, interrupt)
 		local _, _, root = self:Character()
 		local offset = root and Vector3.new(root.Position.X - spot.X, 0, root.Position.Z - spot.Z).Magnitude
 		if offset and offset <= 8 and self:Field(root.Position) == field and not (interrupt and interrupt()) then
@@ -6736,30 +7038,15 @@ function App:StartHiveConversion(hiveRef, hive, phase, platform, pollen, cancell
 end
 
 function App:ReachHive(position, generation, interrupt)
-	local interactionRadius = 9 -- The hive interaction accepts positions within nine studs of the spawn.
-	local character, _, root = self:Character()
-	if not root then
+	if typeof(position) ~= "Vector3" then
 		return false
 	end
-	local function canWalk()
-		return self:BossAlive(character, generation) and not (interrupt and interrupt())
+	-- Approach from the aisle so the avatar can reach the normal interaction area.
+	local approach = position + Vector3.new(0, 2, 6)
+	if self:PathfindTo(approach, generation, 8, interrupt, 4) then
+		return true
 	end
-	if not canWalk() then
-		return false
-	end
-	-- Use the same PathfindingService waypoint mover for the full trip, including the final hive approach.
-	if (root.Position - position).Magnitude > interactionRadius then
-		if not self:MoveTo(position, generation, false, nil, interrupt) then
-			return false
-		end
-	end
-	return canWalk() and (root.Position - position).Magnitude <= interactionRadius
-end
-
--- Conversion must never reset/kill the character to return to the hive.
--- App:Convert always returns by walking the PathfindingService route in App:ReachHive.
-function App:ResetToHive()
-	return false
+	return self:PathfindTo(position, generation, 8, interrupt, 2)
 end
 
 -- Waits while the hive empties the bag. It used to stop after a fixed 180 s even while pollen was still going down; a
@@ -6831,6 +7118,7 @@ function App:Convert(generation, interrupt)
 		return postpone("could not find the claimed hive")
 	end
 
+	-- resetconvert is forced off; return through the normal pathfinder.
 	self:SetStatus("Returning to hive")
 	if not self:ReachHive(spawn.Value.Position, generation, interrupt) or cancelled() then
 		return postpone("could not reach the hive")
@@ -7261,89 +7549,8 @@ function App:FindWindy()
 	return nil
 end
 
--- Windy platform method. The platform sits well above Windy and follows its height; the character
--- walks around it, never straight over it (Windy rising into you deals damage).
-local WINDY_PLATFORM_HEIGHT = 18 -- platform top this far above Windy's body
-local WINDY_PLATFORM_SLACK = 6 -- move the platform once Windy's height drifts this far
-local WINDY_RING = 16 -- default standing distance from Windy, measured flat
-local WINDY_KEEP_OUT = 10 -- never step closer than this to Windy, measured flat
-local WINDY_REACH = 45 -- ignore tokens and targets farther than this from Windy
-local WINDY_RETREAT_HEALTH = 0.4 -- below this share of health, back off and stop chasing
-local WINDY_RECOVER_HEALTH = 0.7 -- resume chasing once health is back above this
-local WINDY_RETREAT_RING = 32 -- standing distance while healing
-local WINDY_TRAVEL_SPEED = 20 -- studs per second above which the wild bee counts as flying to a new field
--- Windy's Gusts and Tornadoes hit this far from their centre (Atlas uses the same radius).
-local WINDY_HAZARD_RADIUS = 22
--- Seconds to collect each level's drops before flying back to the cloud.
-local WINDY_LOOT_SECONDS = 6
-
-function App:WindyHazards()
-	local hazards = {}
-	local particles = workspace:FindFirstChild("Particles")
-	for _, object in ipairs(particles and particles:GetChildren() or {}) do
-		if object.Name == "Gust" or object.Name == "TornadoInstance" then
-			local position = self:Position(object)
-			if position then
-				hazards[#hazards + 1] = { position = position, radius = WINDY_HAZARD_RADIUS }
-			end
-		end
-	end
-	return hazards
-end
-
--- The best thing to walk to on Windy's platform: a precise target first, then the nearest wanted
--- token. Both must be at platform height, outside Windy's keep-out circle and clear of Gusts.
-function App:WindyPlatformTarget(center, standY)
-	local _, _, root = self:Character()
-	if not root then
-		return nil
-	end
-	local hazards = self:WindyHazards()
-	local function usable(position, height)
-		local flat = Vector3.new(position.X - center.X, 0, position.Z - center.Z).Magnitude
-		return flat >= WINDY_KEEP_OUT
-			and flat <= WINDY_REACH
-			and math.abs(position.Y - standY) <= height
-			and self:SafePosition(position, nil, hazards)
-	end
-	local mark = self:PreciseTarget(root, function(position)
-		return usable(position, 10)
-	end)
-	if mark then
-		return mark.Position, nil, mark
-	end
-	local best, bestDistance
-	local now = os.clock()
-	for _, tokens in ipairs({ self:TrackedTokens() }) do
-		for token in pairs(tokens) do
-			if
-				token.Parent
-				and token.Transparency < 0.1
-				and not self:TokenTaken(token)
-				and now - (self.SeenTokens[token] or -10) >= 0.8
-				and usable(token.Position, 8)
-				and not Logic.lootSkipped(self:TokenIcon(token))
-			then
-				local distance = (token.Position - root.Position).Magnitude
-				if not bestDistance or distance < bestDistance then
-					best, bestDistance = token, distance
-				end
-			end
-		end
-	end
-	return best and best.Position, best
-end
-
--- Windy's resting NPC on its cloud; it moves to a new field after each level.
-function App:WindyCloud()
-	local npcs = workspace:FindFirstChild("NPCBees")
-	for _, bee in ipairs(npcs and npcs:GetChildren() or {}) do
-		if bee.Name:find("Windy", 1, true) then
-			return bee
-		end
-	end
-	return nil
-end
+-- Windy moves naturally between fields; this threshold only identifies its next field.
+local WINDY_TRAVEL_SPEED = 20
 
 -- The field whose centre lies closest to a heading line, ahead of the starting point. Windy flies
 -- centre to centre, so its destination sits on the line while fields it only passes over sit off it.
@@ -7391,173 +7598,6 @@ function App:WindyDestination(bee)
 	end
 	self.WindyTrack = { bee = bee, at = now, position = position, field = field, moving = moving }
 	return field, moving
-end
-
--- Fly into Windy's cloud to spawn the wild Windy Bee. Returns the Windy monster once it appears.
-function App:SummonWindy(bee, generation)
-	local function monster()
-		return self:FindMonster("Windy Bee")
-	end
-	local limit = os.clock() + 8
-	while self:IsRunning(generation) and bee.Parent and not monster() and os.clock() < limit do
-		local cloud = self:Position(bee)
-		if not cloud then
-			break
-		end
-		self:MoveTo(cloud, generation, true, nil, function()
-			return monster() ~= nil
-		end)
-		task.wait(0.1)
-	end
-	return monster()
-end
-
--- Platform method: summon Windy at its cloud, then for each level stand on a platform level with
--- Windy and walk around it collecting tokens and precise targets. When a level dies, collect its
--- loot on the field and fly back to the cloud for the next level.
-function App:FightWindyPlatform(bee, field, generation)
-	local before = table.clone(self:Inventory(true))
-	local fields, kills = { [field] = true }, 0
-	local lastLevel, lastSeen = self:MonsterLevel(bee), os.clock()
-	self.TouchedPrecise = self.TouchedPrecise or {}
-	while self:IsRunning(generation) do
-		local monster = self:FindMonster("Windy Bee")
-		local cloud = not monster and self:WindyCloud()
-		if cloud then
-			self:SetStatus("Flying to Windy's cloud")
-			monster = self:SummonWindy(cloud, generation)
-		end
-		if not monster then
-			if os.clock() - lastSeen >= math.max(5, self.Config.windywait) then
-				break
-			end
-			self:SetStatus("Waiting for Windy's next level")
-			task.wait(0.5)
-			continue
-		end
-		local level = self:MonsterLevel(monster)
-		local humanoid = monster:FindFirstChildOfClass("Humanoid")
-		local position = self:Position(monster)
-		-- Between fields the bee is over no field yet; the travel step below takes us to where it lands.
-		local currentField = position and self:Field(position)
-		-- Windy climbs a level after each defeat; stop once it passes your maximum.
-		if not humanoid or (currentField and not self:FieldAllowed(currentField)) or not Logic.windyAllowed(self.Config, level) then
-			self.Completed[monster] = true
-			break
-		end
-		field, lastLevel, lastSeen = currentField or field, level, os.clock()
-		fields[field] = true
-		self.Stats.s.windySeen = { job = self.Job, at = os.time() }
-		local platformY, retreating
-		while self:IsRunning(generation) and monster.Parent and humanoid.Health > 0 do
-			local _, myHumanoid, root = self:Character()
-			if not root then
-				if not self:WaitCharacter(generation) then
-					break
-				end
-				platformY = nil
-				continue
-			end
-			local center = self:Position(monster)
-			if not center then
-				break
-			end
-			local here = self:Field(center)
-			local heading, travelling = self:WindyDestination(monster)
-			if travelling and heading and heading ~= here then
-				-- The bee is flying to another field: go straight there instead of trailing it.
-				if not self:FieldAllowed(heading) then
-					break
-				end
-				self:DestroyPlatform()
-				platformY = nil
-				self:SetStatus("Heading to Windy's next field: " .. heading.Name)
-				-- Arrive at platform height, not where the bee itself will land.
-				local arrivalY = center.Y + WINDY_PLATFORM_HEIGHT + 3.5
-				self:MoveTo(Vector3.new(heading.Position.X, arrivalY, heading.Position.Z), generation, true, nil, function()
-					if not monster.Parent or humanoid.Health <= 0 then
-						return true
-					end
-					-- Re-plan when the prediction changes or the bee settles.
-					local next, still = self:WindyDestination(monster)
-					return still ~= nil and (next ~= heading or not still)
-				end)
-				task.wait(0.1)
-				continue
-			end
-			if here and here ~= field then
-				if not self:FieldAllowed(here) then
-					break
-				end
-				field, platformY = here, nil
-				fields[field] = true
-			end
-			self:UseOil("Windy Bee")
-			local wantY = center.Y + WINDY_PLATFORM_HEIGHT
-			if not platformY or math.abs(platformY - wantY) > WINDY_PLATFORM_SLACK then
-				platformY = wantY
-				self:CreatePlatform(field, nil, Vector3.new(field.Position.X, platformY, field.Position.Z))
-			end
-			local standY = platformY + 3.5
-			local health = myHumanoid.Health / math.max(1, myHumanoid.MaxHealth)
-			if retreating then
-				retreating = health < WINDY_RECOVER_HEALTH
-			else
-				retreating = health < WINDY_RETREAT_HEALTH
-			end
-			local goal, token, mark
-			if not retreating then
-				goal, token, mark = self:WindyPlatformTarget(center, standY)
-			end
-			if not goal then
-				-- Nothing to grab: keep a ring distance from Windy on the side we are already on.
-				local away = Vector3.new(root.Position.X - center.X, 0, root.Position.Z - center.Z)
-				away = away.Magnitude > 0.5 and away.Unit or Vector3.new(1, 0, 0)
-				local ring = retreating and WINDY_RETREAT_RING or WINDY_RING
-				goal = Vector3.new(center.X + away.X * ring, standY, center.Z + away.Z * ring)
-			end
-			self:SetStatus(
-				(retreating and "Healing beside level %d Windy at %s" or "Fighting level %d Windy from a platform at %s"):format(level, field.Name)
-			)
-			if math.abs(root.Position.Y - standY) > 6 then
-				-- Off the platform (respawn, loot, new field): fly onto it beside Windy.
-				self:MoveTo(Vector3.new(goal.X, standY, goal.Z), generation, true)
-			else
-				myHumanoid:MoveTo(Vector3.new(goal.X, root.Position.Y, goal.Z))
-			end
-			local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z).Magnitude
-			if flat < 3 then
-				if token then
-					self.SeenTokens[token] = os.clock()
-					self:ObserveTokenPickup(token, generation)
-				elseif mark then
-					self.TouchedPrecise[mark] = os.clock()
-				end
-			end
-			task.wait(0.1)
-		end
-		self:DestroyPlatform()
-		if not self:IsRunning(generation) then
-			return false
-		end
-		self.Completed[monster] = true
-		if humanoid.Health > 0 and monster.Parent then
-			break
-		end
-		kills += 1
-		local character = select(1, self:Character())
-		if character then
-			self:SetStatus(("Collecting level %d Windy loot at %s"):format(level, field.Name))
-			self:AtlasLoot(field, WINDY_LOOT_SECONDS, generation, character, { priorityIcon = "3030569073" })
-		end
-	end
-	self:DestroyPlatform()
-	if not self:IsRunning(generation) then
-		return false
-	end
-	self.Completed[bee] = true
-	self.PendingEventLoot = { kind = "wnd", before = before, fields = fields, kills = kills, level = lastLevel, tokens = 0 }
-	return self:FinishEventLoot(generation)
 end
 
 -- Precise bees mark spots as "Crosshair" parts in workspace.Particles; standing on one gives a large
@@ -7627,9 +7667,6 @@ function App:PreciseTarget(root, accept)
 end
 
 function App:FightWindy(bee, field, _, generation)
-	if self.Config.windymethod ~= "Walk" then
-		return self:FightWindyPlatform(bee, field, generation)
-	end
 	local before = table.clone(self:Inventory(true))
 	local lastSeen = os.clock()
 	local fields = { [field] = true }
@@ -7869,7 +7906,7 @@ function App:BossFieldStep(field, generation, options)
 	local target = selected and selected.Position
 	local precise
 	-- Precise targets come before ordinary tokens in every boss fight; loot windows skip them.
-	if not options.loot and not (selected and Logic.tweenLoot(self.Config, selectedIcon)) then
+	if not options.loot and not (selected and Logic.rareLootPriority(self.Config, selectedIcon)) then
 		local mark = self:PreciseTarget(root, function(point)
 			return inField(point) and (not pathClear or pathClear(root.Position, point, false))
 				and (not engage or not center or (flatDistance(point, center) >= radius + 1 and flatDistance(point, center) <= engage))
@@ -7888,8 +7925,8 @@ function App:BossFieldStep(field, generation, options)
 		if selected then
 			self.SeenTokens[selected] = os.clock()
 		end
-		if selected and Logic.tweenLoot(self.Config, selectedIcon) then
-			self:MoveTo(target, generation, true, nil, function() return moveUnsafe(target) end)
+		if selected and Logic.rareLootPriority(self.Config, selectedIcon) then
+			self:MoveTo(target, generation, function() return moveUnsafe(target) end)
 		elseif self:WalkBossPoint(target, generation, precise and 2 or 3, character, function()
 			return moveUnsafe(target)
 		end, true, selected) and precise then
@@ -7936,7 +7973,7 @@ function App:FightMondo(monster, field, generation)
 	end
 	if not ended() and (self:Field(root.Position) ~= field or math.abs(root.Position.Y - field.Position.Y) > 12) then
 		local entry = self:MondoFightPoint(field, root.Position, center, self:Hazards(nil, monster), radius, pathClear)
-		if (not entry or not self:MoveTo(entry, generation, nil, nil, function()
+		if (not entry or not self:MoveTo(entry, generation, function()
 			return ended() or hit() or not pathClear(root.Position, entry, false)
 		end)) and not ended() then
 			return false
@@ -8373,9 +8410,8 @@ function Backend:Command(command)
 		App:Log(ok and "Dashboard config applied" or "Dashboard config rejected: " .. tostring(reason))
 		App:Notify(ok and "Config updated from the dashboard" or "Dashboard config rejected")
 	elseif action == "update" then
-		local channel = value == "canary" and "canary" or "main"
-		local ok, reason = App:Update(channel)
-		App:Log(ok and (channel == "canary" and "Updating to the canary release" or "Updating to the latest release")
+		local ok, reason = App:Update("main")
+		App:Log(ok and "Updating from the pinned MainV3.lua source"
 			or "Update failed: " .. tostring(reason))
 	elseif action == "hop" or action == "rejoin" then
 		if App.Running then
@@ -8636,115 +8672,27 @@ function Backend:PollDashboard()
 	end
 end
 
--- Before a different build replaces the reload copy, keep the current one as the fallback the reload
--- boot runs if the new build fails to start (bad release protection).
-local PREVIOUS_SOURCE = "BubbleHop/source_readable.prev.lua"
-function App:KeepPreviousSource(newSource, current)
-	if type(current) == "string" and #current > 10000 and current ~= newSource then
-		self:Write(PREVIOUS_SOURCE, current, true)
-	end
-end
-
--- Runs at every arrival. It used to compile the whole saved script again to check it and rewrite it, even when
--- the reload boot had just started this very copy in this server; on phones that cost seconds per hop.
+-- The auto-execute file is only a thin bootstrap for the same canonical source.
+-- It deliberately does not load source snapshots or discover other files as code.
 function App:EnsureBoot()
-	local source
-	local cached = self:Read(self.SourceFile, nil, true)
-	local localBoot = Environment and Environment._bhReadableBootLoading == game.JobId
-	if self.ReleaseURL then
-		local stamped = Environment and Environment._bhMainRelease == self.Version
-		local stamp = ("getgenv()._bhMainRelease = %q\n"):format(self.Version or "")
-		local function usable(value)
-			if type(value) ~= "string" or #value <= 10000 or (stamped and value:sub(1, #stamp) ~= stamp) then
-				return false
-			end
-			local ok, chunk = pcall(loadstring, value)
-			return ok and type(chunk) == "function"
-		end
-		local running = localBoot and type(cached) == "string" and #cached > 10000
-			and (not stamped or cached:sub(1, #stamp) == stamp)
-		if running then
-			source = cached -- the copy running now: it already compiled and started
-		elseif (localBoot or stamped) and usable(cached) then
-			source = cached
-		else
-			local response = self:Request({
-				Url = self.ReleaseURL,
-				Method = "GET",
-				Headers = { ["Cache-Control"] = "no-cache", Pragma = "no-cache" },
-			})
-			if response and response.StatusCode == 200 and usable(response.Body) then
-				source = response.Body
-			elseif usable(cached) then
-				source = cached
-			end
-		end
-	else
-		local candidates = { self.SourceFile, "BubbleHop.readable.lua", "BubbleHop.release.lua" }
-		local origin = ScriptOrigin
-		if type(origin) == "string" and #origin < 1000 then
-			local path = origin:match("^@(.+)$")
-			if path then
-				table.insert(candidates, 1, path)
-			end
-		end
-		if type(origin) == "string" and #origin > 10000 and origin:find(SOURCE_MARKER, 1, true) then
-			source = origin
-		else
-			for _, path in ipairs(candidates) do
-				local candidate = self:Read(path, nil, true)
-				if type(candidate) == "string" and #candidate > 10000 and candidate:find(SOURCE_MARKER, 1, true) then
-					source = candidate
-					break
-				end
-			end
-		end
-	end
-	if source and source ~= cached then
-		self:KeepPreviousSource(source, cached)
-	end
-	if not source or (source ~= cached and not self:Write(self.SourceFile, source, true)) then
-		self:Log("Unable to save the reload loader. Check executor file permissions")
-		return false
-	end
-	local boot = [[
+	local boot = ([=[
 local environment = getgenv()
 if environment.queue == false then return end
 if environment._bhReadableBoot == game.JobId and environment.BubbleHop and environment.BubbleHop.Alive then return end
 if environment._bhReadableBootLoading == game.JobId then return end
 environment._bhReadableBootLoading = game.JobId
-local players = game:GetService("Players")
-repeat task.wait() until players.LocalPlayer
-local runfile = "BubbleHop/readable_" .. players.LocalPlayer.UserId .. ".run"
-local function running()
-    local ok, timestamp = pcall(function() return tonumber(readfile(runfile)) end)
-    return ok and timestamp and timestamp > 0 and os.time() - timestamp < 900
-end
-local reconnecting = false
-pcall(function() game:GetService("GuiService").ErrorMessageChanged:Connect(function(message)
-    if message == "" or not running() or reconnecting then return end
-    local app = environment.BubbleHop
-    if app and app.Alive and app.Running then return end
-    reconnecting = true
-    task.spawn(function()
-        while running() do
-            pcall(function() game:GetService("TeleportService"):Teleport(game.PlaceId, players.LocalPlayer) end)
-            task.wait(10)
-        end
-        reconnecting = false
-    end)
-end) end)
+local sourceUrl = %q
+local marker = %q
 task.spawn(function()
-    local identity = setthreadidentity or setidentity
-    if identity then pcall(identity, 8) end
-    -- No wait for game:IsLoaded(): compiling and starting the script overlaps with the game's own loading, and the
-    -- farm loop waits for account data, character and map itself (App:WaitGameData).
     for attempt = 1, 3 do
         if environment.queue == false then break end
         local ok, message = pcall(function()
-            local chunk, reason = loadstring(readfile("BubbleHop/source_readable.lua"))
-            assert(chunk, reason)
-            return chunk()
+            local source = game:HttpGet(sourceUrl)
+            local stamp = 'getgenv()._bhMainRelease = "'
+            assert(type(source) == "string" and #source > 10000 and source:sub(1, #stamp) == stamp and source:find(marker, 1, true), "Rejected non-canonical BubbleHop source")
+            local chunk, reason = loadstring(source)
+            assert(type(chunk) == "function", reason or "BubbleHop source did not compile")
+            chunk()
         end)
         local app = environment.BubbleHop
         if ok and app and app.Alive and app.StartupReady ~= false then
@@ -8752,60 +8700,46 @@ task.spawn(function()
             environment._bhReadableBootLoading = nil
             return
         end
-        warn("[BubbleHop] reload attempt " .. attempt .. " failed " .. tostring(message))
+        warn("[BubbleHop] canonical reload attempt " .. attempt .. " failed: " .. tostring(message))
         if attempt < 3 then task.wait(attempt) end
-    end
-    -- The new build would not start: run the previous one that did.
-    if environment.queue ~= false and isfile and isfile("BubbleHop/source_readable.prev.lua") then
-        local ok, message = pcall(function()
-            local chunk, reason = loadstring(readfile("BubbleHop/source_readable.prev.lua"))
-            assert(chunk, reason)
-            return chunk()
-        end)
-        local app = environment.BubbleHop
-        if ok and app and app.Alive and app.StartupReady ~= false then
-            warn("[BubbleHop] the new build did not start; running the previous build")
-            environment._bhReadableBoot = game.JobId
-        else
-            warn("[BubbleHop] the previous build did not start either " .. tostring(message))
-        end
     end
     environment._bhReadableBootLoading = nil
 end)
-]]
+]=]):format(CANONICAL_SOURCE_URL, SOURCE_MARKER)
+
 	if self:Read("BubbleHop/readable_boot.lua", nil, true) == boot then
 		return true
 	end
 	return self:Write("BubbleHop/readable_boot.lua", boot, true)
 end
 
--- Downloads the latest release, saves it as the reload snapshot and runs it in place of this instance.
--- channel "canary" loads BubbleHop.canary.lua next to the main file (sent by the backend's canary to a few accounts;
--- "main" sends them back). It stays loaded across hops, as the saved source is what each reload runs.
+-- Updates are accepted only from the single canonical MainV3.lua URL. No canary URL,
+-- dashboard-provided URL, local source candidate, or previous-build fallback is executable.
 function App:Update(channel)
-	if not self.ReleaseURL then
-		return false, "No release URL"
+	if channel ~= nil and channel ~= "main" then
+		return false, "Only the pinned MainV3.lua source is allowed"
 	end
-	local url = self.ReleaseURL
-	if channel == "canary" then
-		url = url:gsub("BubbleHop%.lua$", "BubbleHop.canary.lua")
+	local fetched, source = pcall(function()
+		return game:HttpGet(CANONICAL_SOURCE_URL .. "?t=" .. os.time())
+	end)
+	if not fetched then
+		return false, "Pinned GitHub fetch failed: " .. tostring(source)
 	end
-	local response = self:Request({
-		Url = url .. "?t=" .. os.time(),
-		Method = "GET",
-		Headers = { ["Cache-Control"] = "no-cache", Pragma = "no-cache" },
-	}, 20)
-	local source = response and response.StatusCode == 200 and response.Body
 	local stamp = 'getgenv()._bhMainRelease = "'
-	if type(source) ~= "string" or #source < 10000 or source:sub(1, #stamp) ~= stamp then
-		return false, "Release download failed"
+	if type(source) ~= "string"
+		or #source < 10000
+		or #source > 2097152
+		or source:sub(1, #stamp) ~= stamp
+		or not source:find(SOURCE_MARKER, 1, true)
+	then
+		return false, "Pinned MainV3.lua download failed validation"
 	end
-	local chunk = loadstring(source)
-	if type(chunk) == "function" then
-		self:KeepPreviousSource(source, self:Read(self.SourceFile, nil, true))
+	local chunk, reason = loadstring(source)
+	if type(chunk) ~= "function" then
+		return false, "Pinned MainV3.lua did not compile: " .. tostring(reason)
 	end
-	if type(chunk) ~= "function" or not self:Write(self.SourceFile, source, true) then
-		return false, "Release did not compile or could not be saved"
+	if not self:Write(self.SourceFile, source, true) then
+		return false, "Could not save the pinned source snapshot"
 	end
 	if self.Running then
 		self:Save()
@@ -8961,7 +8895,7 @@ function App:HopBlocked()
 		or self.ActiveSprout
 		or self.PendingSproutLoot
 		or self.PendingBossLoot
-		or self.PendingPlanterLoot
+		or (self.Config.planters and self.PendingPlanterLoot)
 		or self.PendingEventLoot
 		or self.BlessingBusy
 		or self.BlessingOwnChallenge
@@ -9137,8 +9071,6 @@ function App:Hop(generation, destination, manual, hiveUnavailable)
 		generation = self.Generation
 	end
 	self:CancelMovement()
-	self:DestroyPlatform()
-	self:DestroyBossRamp()
 	-- Hops to a searcher's find are urgent: the find is gone within minutes.
 	local urgent = destination ~= nil and destination ~= self.Job and not manual
 	local ready, prepared, reason = pcall(self.PrepareHop, self, generation, urgent, hiveUnavailable, not destination and (not manual or self.TaskKind == "idle"))
@@ -9168,9 +9100,9 @@ function App:Hop(generation, destination, manual, hiveUnavailable)
 	end
 	self:Save()
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(readfile("BubbleHop/readable_boot.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	elseif Environment.queue ~= false then
-		self:Log("Executor has no teleport queue. Put BubbleHop/readable_boot.lua in autoexec for reloads")
+		self:Log("Executor has no teleport queue. Put the generated BubbleHop/readable_boot.lua in autoexec for canonical-source reloads")
 	end
 	local fullDeadline, aborted = self:TeleportAttempts(generation, destination, reported)
 	if aborted then
@@ -9269,7 +9201,7 @@ function App:RefreshBalloonBlessing(generation, interrupt)
 		end
 		self.BlessingBusy = true
 		self:SetStatus("Refreshing Balloon Blessing")
-		local moved = self:MoveTo(platform.Position + Vector3.new(0, 3, 0), generation, nil, nil, interrupt)
+		local moved = self:MoveTo(platform.Position + Vector3.new(0, 3, 0), generation, interrupt)
 		if interrupt and interrupt() then
 			self.BlessingBusy = false
 			self.Stats.nextBlessingAttempt = os.time() + 30
@@ -9549,12 +9481,22 @@ function App:FinishPlanterLoot(generation)
 	if not pending then
 		return true
 	end
+	if not self.Config.planters then
+		self.PendingPlanterLoot = nil
+		return true
+	end
 	local character = select(1, self:Character())
 	if not character or not self:BossAlive(character, generation) then
 		return false
 	end
 	self:SetStatus("Collecting " .. pending.name .. " loot")
-	local _, complete = self:AtlasLoot(pending.field, 5, generation, character)
+	local _, complete = self:AtlasLoot(pending.field, 5, generation, character, {
+		interrupt = function() return not self.Config.planters end,
+	})
+	if not self.Config.planters then
+		self.PendingPlanterLoot = nil
+		return true
+	end
 	if (not complete or not self:BossAlive(character, generation)) and not self:LootGiveUp(pending, generation, "planter") then
 		return false
 	end
@@ -9681,9 +9623,15 @@ end
 -- ManagePlanters should return.
 function App:HarvestPlanters(owned, generation, interrupt)
 	local function yield()
-		return interrupt ~= nil and interrupt()
+		return not self.Config.planters or (interrupt ~= nil and interrupt())
+	end
+	if not self.Config.planters then
+		return true
 	end
 	for _, planter in ipairs(owned) do
+		if not self.Config.planters then
+			return true
+		end
 		if not self:IsRunning(generation) then
 			return false
 		end
@@ -9693,20 +9641,17 @@ function App:HarvestPlanters(owned, generation, interrupt)
 		self:ObservePlanterField(planter, self:Field(planter.Pos, true))
 		local growth = Logic.number(planter.GrowthPercent, 0, 0, 1)
 		local name = self:PlanterName(planter)
-		if
-			self.Config.planters
-			and Logic.harvestReady(growth, name, self:PlanterSmoking(planter), self.Config.pl, PlanterHours[name])
-		then
+		if Logic.harvestReady(growth, name, self:PlanterSmoking(planter), self.Config.pl, PlanterHours[name]) then
 			local field = self:Field(planter.Pos, true)
 			if not field then
 				self:PlanterProblem("Waiting for the field of a ready planter")
 				self.NextPlanterCheck = os.clock() + 5
 				return self:IsRunning(generation)
 			end
-			if growth >= 1 or self:FieldAllowed(field, self.Config.pl.fieldsoff) then
+			if self:FieldAllowed(field, self.Config.pl.fieldsoff) then
 				if
-					not self:GoToField(field, generation, interrupt)
-					or not self:WalkBossPoint(planter.Pos + Vector3.new(0, 3, 0), generation, 3, nil, interrupt)
+					not self:GoToField(field, generation, yield)
+					or not self:WalkBossPoint(planter.Pos + Vector3.new(0, 3, 0), generation, 3, nil, yield)
 				then
 					if yield() then
 						return self:IsRunning(generation)
@@ -9718,7 +9663,7 @@ function App:HarvestPlanters(owned, generation, interrupt)
 				self:SetStatus("Harvesting " .. tostring(planter.Type) .. " planter")
 				-- Atlas sends the collect twice when the first one does not take.
 				for _ = 1, 2 do
-					if planter.Active == false or not planter.PotModel or not planter.PotModel.Parent then
+					if not self.Config.planters or planter.Active == false or not planter.PotModel or not planter.PotModel.Parent then
 						break
 					end
 					self:Remote("PlanterModelCollect", planter.ActorID)
@@ -9731,7 +9676,9 @@ function App:HarvestPlanters(owned, generation, interrupt)
 						or not planter.PotModel.Parent
 						or os.clock() > deadline
 				end
-				if planter.Active == false or not planter.PotModel or not planter.PotModel.Parent then
+				if not self.Config.planters then
+					return true
+				elseif planter.Active == false or not planter.PotModel or not planter.PotModel.Parent then
 					self:ObservePlanterField(planter, field, true)
 					self.PendingPlanterLoot = {
 						name = name,
@@ -9756,7 +9703,10 @@ end
 -- Places planters for the nectars that need them most, up to three.
 function App:PlantPlanters(generation, interrupt)
 	local function yield()
-		return interrupt ~= nil and interrupt()
+		return not self.Config.planters or (interrupt ~= nil and interrupt())
+	end
+	if not self.Config.planters then
+		return self:IsRunning(generation)
 	end
 	local ready, reason = self:PlanterReady()
 	if not ready then
@@ -9791,6 +9741,9 @@ function App:PlantPlanters(generation, interrupt)
 	end)
 	local inventory = self:PlanterInventory()
 	for _, nectar in ipairs(priorities) do
+		if not self.Config.planters then
+			return self:IsRunning(generation)
+		end
 		if #owned >= 3 or not self:IsRunning(generation) then
 			break
 		end
@@ -9820,7 +9773,7 @@ function App:PlantPlanters(generation, interrupt)
 					if yield() then
 						return self:IsRunning(generation)
 					end
-					if self:GoToField(field, generation, interrupt) then
+					if self:GoToField(field, generation, yield) and self.Config.planters then
 						self:SetStatus("Planting " .. selected .. " at " .. fieldName)
 						self:Remote("PlayerActivesCommand", { Name = selected })
 						task.wait(1)
@@ -9833,7 +9786,7 @@ function App:PlantPlanters(generation, interrupt)
 							self:PlanterProblem("Planter placement was not confirmed")
 							return self:IsRunning(generation)
 						end
-					elseif yield() then
+					elseif not self.Config.planters or yield() then
 						return self:IsRunning(generation)
 					else
 						self:PlanterProblem("Could not reach a planter field")
@@ -9850,11 +9803,13 @@ function App:PlantPlanters(generation, interrupt)
 end
 
 function App:ManagePlanters(generation, interrupt)
+	-- OFF means no planter collection, loot sweep, or placement.
+	if not self.Config.planters then
+		self.PendingPlanterLoot = nil
+		return self:IsRunning(generation)
+	end
 	if not self:FinishPlanterLoot(generation) then
 		return false
-	end
-	if not self.Config.planters then
-		return self:IsRunning(generation)
 	end
 	if os.clock() < (self.NextPlanterCheck or 0) or self:BackoffLeft("planters") > 0 then
 		return self:IsRunning(generation)
@@ -9872,9 +9827,6 @@ function App:ManagePlanters(generation, interrupt)
 	local result = self:HarvestPlanters(owned, generation, interrupt)
 	if result ~= nil then
 		return result
-	end
-	if not self.Config.planters then
-		return self:IsRunning(generation)
 	end
 	return self:PlantPlanters(generation, interrupt)
 end
@@ -10230,8 +10182,8 @@ function App:CollectChosenToken(chosen, field, generation, character, hazards, o
 	local token, icon, detour = chosen[1], chosen[2], chosen[3]
 	self.SeenTokens[token] = os.clock()
 	local arrived
-	if not options.combatIcons and Logic.tweenLoot(self.Config, icon) then
-		arrived = self:MoveTo(token.Position, generation, true, nil, options.interrupt)
+	if not options.combatIcons and Logic.rareLootPriority(self.Config, icon) then
+		arrived = self:MoveTo(token.Position, generation, options.interrupt)
 	elseif detour then
 		arrived = self:WalkFieldDetour(field, token, generation, character, hazards, options.radius, options.interrupt, options.edge, refreshHazards, hazardInterval)
 	elseif frame then
@@ -10395,7 +10347,7 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 	local minimum, finish, busy = options.minSeconds or math.min(seconds, 5), started + seconds + 15, started
 	-- R8: with a report waiting, the window closes the moment no wanted drop is left, so the hop starts at once.
 	local reportCheckAt, reportWaiting = 0, false
-	while self:BossAlive(character, generation) do
+	while self:BossAlive(character, generation) and not (options.interrupt and options.interrupt()) do
 		local moved, pending = self:AtlasFarmStep(field, generation, options)
 		local now = os.clock()
 		if moved or pending then
@@ -10419,99 +10371,9 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 	return self.Stats.s.tokens - collected, false
 end
 
-function App:DestroyBossRamp()
-	if self.BossRamp then
-		self.BossRamp:Destroy()
-		self.BossRamp = nil
-	end
-end
-
 function App:EnterBossArena(boss, generation, character)
-	self:SetStatus("Going to " .. boss.name)
-	if boss.key == "crab" then
-		local field = workspace.FlowerZones:FindFirstChild("Coconut Field")
-		if not field then
-			return false
-		end
-		local platform = self:CreatePlatform(field, 0, boss.origin)
-		platform.Size = Vector3.new(field.Size.X, 1, field.Size.Z)
-		local _, _, root = self:Character()
-		if not root then
-			return false
-		end
-		if (root.Position - boss.origin).Magnitude > 50 and self:Field(root.Position) ~= field then
-			if not self:MoveTo(boss.entry, generation, true) or not self:BossPause(8, generation, character) then
-				return false
-			end
-		end
-		return self:BossAlive(character, generation)
-			and self:MoveTo(boss.origin + Vector3.new(0, 4, 0), generation, true)
-	end
-	local _, _, root = self:Character()
-	if not root then
-		return false
-	end
-	if boss.key == "tb" then
-		if root.Position.Y > 20 or root.Position.X < 260 then
-			local ramp = Instance.new("Part")
-			ramp.Name, ramp.Anchored, ramp.CanCollide, ramp.Transparency = "BubbleHopTunnelRamp", true, true, 1
-			ramp.Position, ramp.Orientation, ramp.Size =
-				Vector3.new(284.25, 75, -61), Vector3.new(135, 0, 0), Vector3.new(10, 1, 30)
-			ramp.Parent, self.BossRamp = workspace, ramp
-			if not self:MoveTo(Vector3.new(284, 66, -72), generation) then
-				return false
-			end
-			if not self:WalkBossPoint(Vector3.new(284, 88, -51), generation, 3, character) then
-				return false
-			end
-			if not self:BossPause(0.2, generation, character) then
-				return false
-			end
-			if not self:WalkBossPoint(Vector3.new(284, 88, -46), generation, 2, character) then
-				return false
-			end
-			local deadline = os.clock() + 8
-			repeat
-				if not self:BossAlive(character, generation) then
-					return false
-				end
-				local _, humanoid = self:Character()
-				local offset = Vector3.new(284 - root.Position.X, 0, -46 - root.Position.Z)
-				humanoid:Move(offset.Magnitude > 0.75 and offset.Unit or Vector3.zero, false)
-				if offset.Magnitude <= 0.75 then
-					local velocity = root.AssemblyLinearVelocity
-					root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-				end
-				Services.RunService.Heartbeat:Wait()
-				_, _, root = self:Character()
-			until not root or root.Position.Y < 15 or os.clock() > deadline
-			if not root or root.Position.Y >= 15 then
-				return false
-			end
-		end
-		return self:WalkBossPoint(boss.entry, generation, 8, character)
-	end
-	if root.Position.Z < 140 or root.Position.Y > 20 then
-		local misc = workspace:FindFirstChild("Decorations")
-		misc = misc and misc:FindFirstChild("Misc")
-		local revised = misc and misc:FindFirstChild("Blue Flower 5")
-		local approach = revised and Vector3.new(227, 4, 120) or Vector3.new(219, 4, 125)
-		if not self:MoveTo(approach, generation) or not self:BossPause(0.35, generation, character) then
-			return false
-		end
-		local _, humanoid = self:Character()
-		if not humanoid then
-			return false
-		end
-		humanoid.Jump = true
-		if revised and not self:WalkBossPoint(Vector3.new(219, 18, 132), generation, 2, character) then
-			return false
-		end
-		if not self:WalkBossPoint(Vector3.new(219, 4, 150), generation, 2, character) then
-			return false
-		end
-	end
-	return self:WalkBossPoint(boss.entry, generation, 8, character)
+	self:SetStatus("Walking to " .. boss.name)
+	return self:BossAlive(character, generation) and self:MoveTo(boss.entry, generation)
 end
 
 function App:WaitOwnBoss(boss, generation, character)
@@ -10633,7 +10495,7 @@ function App:FightBoss(boss, generation)
 			return false
 		end
 		local before = table.clone(self:Inventory(true))
-		local crabWalk = boss.key == "crab" and self.Config.crabmethod == "Walk"
+		local crabWalk = boss.key == "crab" -- Coconut Crab is always fought on foot
 		local crabField = workspace.FlowerZones:FindFirstChild("Coconut Field")
 		if crabWalk then
 			self:SetStatus("Going to " .. boss.name)
@@ -10653,29 +10515,6 @@ function App:FightBoss(boss, generation)
 		self:SetStatus("Fighting " .. boss.name)
 		if crabWalk then
 			if not self:CrabWalkFight(monster, humanoid, crabField, generation, character) then
-				return false
-			end
-		elseif boss.key == "crab" then
-			local field = workspace.FlowerZones:FindFirstChild("Coconut Field")
-			while self:BossAlive(character, generation) and monster.Parent and humanoid.Health > 0 do
-				local _, _, root = self:Character()
-				if math.abs(root.Position.Y - boss.origin.Y) > 10 then
-					if not self:MoveTo(boss.origin + Vector3.new(0, 4, 0), generation, true) then
-						return false
-					end
-				end
-				self:UseOil("Coconut Crab")
-				self:BossFieldStep(
-					field,
-					generation,
-					{ character = character, origin = boss.origin, range = 30, minY = boss.origin.Y - 8 }
-				)
-			end
-			self:DestroyPlatform()
-			if not self:BossAlive(character, generation) then
-				return false
-			end
-			if not self:MoveTo(field.Position + Vector3.new(0, 3, 0), generation, true) then
 				return false
 			end
 		elseif not self:GroundBossFight(boss, monster, humanoid, generation, character) then
@@ -10703,8 +10542,6 @@ function App:FightBoss(boss, generation)
 	end, debug.traceback)
 	if self.Generation == generation then
 		self:CancelMovement()
-		self:DestroyBossRamp()
-		self:DestroyPlatform()
 	end
 	if not ok then
 		self:Log("Boss fight failed: " .. tostring(result))
@@ -12480,7 +12317,7 @@ function UI:BuildMainPage()
 	self:BuildSummary(servers)
 end
 
--- Tween fights from a platform; Walk uses the Atlas method on the field.
+-- Boss fights use normal ground movement.
 function UI:KillMethod(card, key)
 	return self:Dropdown(card, "Kill method", Choices[key], function()
 		return App.Config[key]
@@ -12491,7 +12328,6 @@ end
 
 function UI:BuildLevelPage(key, title, heading, group, levels)
 	local card = self:Card(self:Page(key, title, group), heading)
-	self:KillMethod(card, key .. "method")
 	if key == "vicious" then
 		self:Toggle(card, "Only gifted", "giftedonly")
 	end
@@ -12535,9 +12371,6 @@ function UI:BuildBossesPage()
 	for _, boss in ipairs({ { "King Beetle", "killkb", "kb" }, { "Tunnel Bear", "killtb", "tb" }, { "Coconut Crab", "killcrab", "crab" } }) do
 		local body = self:Collapsible(card, boss[1], boss[3])
 		self:Toggle(body, "Auto kill " .. boss[1], boss[2])
-		if boss[3] == "crab" then
-			self:KillMethod(body, "crabmethod")
-		end
 	end
 end
 
@@ -12575,31 +12408,12 @@ end
 
 function UI:BuildUtilityPage()
 	local page = self:Page("utility", "Utility")
-	local travel = self:Card(page, "Travel")
-	self:Dropdown(travel, "Movement method", Choices.movement, function()
-		return App.Config.movement
-	end, function(value)
-		App:SetOption("movement", value)
-	end)
-	self:Visible(self:Slider(travel, "Tween speed", "tween", ""), function()
-		return App.Config.movement == "Tween" or App.Config.fastrare
-	end)
-	local walking = self:Card(page, "Walking")
-	self:Toggle(walking, "Fixed walk speed", "walkspeedon")
-	self:Visible(self:Slider(walking, "Walk speed", "walkspeed", ""), function()
-		return App.Config.walkspeedon and not App.Config.walkdynamic
-	end)
-	self:Toggle(walking, "Dynamic walk speed", "walkdynamic")
-	self:Visible(self:Slider(walking, "Walk speed multiplier", "walkmult", "", nil, nil, 0.1, "x"), function()
-		return App.Config.walkdynamic
-	end)
 	local loot = self:Card(page, "Loot collection")
 	self:Toggle(loot, "Farm precise targets", "farmprecise")
 	self:Toggle(loot, "Auto Oil", "autooil")
 	self:SetDropdown(loot, "Auto Oil tasks", "oiltasks", Logic.OilTasks, true)
-	self:Toggle(loot, "Fast tween to rare items", "fastrare")
-	self:SetDropdown(loot, "Rare items to tween to", "raretween", self:LootItems(), true)
-	local honey = self:Card(page, "Honey conversion")
+	self:Toggle(loot, "Prioritize selected rare loot", "fastrare")
+	self:SetDropdown(loot, "Rare items to prioritize", "raretween", self:LootItems(), true)
 	local blessing = self:Card(page, "Balloon Blessing")
 	self:Toggle(blessing, "Refresh Balloon Blessing", "refreshblessing")
 	self:Slider(blessing, "Refresh below", "blessingminutes", "", 1, 59, 1, " min")
@@ -13243,9 +13057,7 @@ function App:TakeFight(target)
 		if self.Take == take then
 			local _, now = self:Character()
 			local won = Logic.number(self.Stats.s[key], 0, 0) > before
-			-- A reset to the hive for conversion (resetconvert) is not a death in the fight.
-			local resetSince = (self.ResetToHiveAt or -math.huge) >= started
-			local outcome = won and "kill" or (fighter and now ~= fighter and not resetSince) and "died"
+			local outcome = won and "kill" or (fighter and now ~= fighter) and "died"
 				or os.clock() - started >= TAKE_TIMEOUT_SECONDS and "timeout" or "lost"
 			local stages = self.ViciousStages
 			if outcome == "kill" and take.kind == "vic" and stages and stages.at >= started then
@@ -13283,7 +13095,8 @@ function App:PendingWorkPause(generation)
 		return 0.25
 	end
 	-- Pending loot is one sub-task with its own limit (SUBTASK_BUDGETS.loot), however many passes it takes.
-	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot or self.PendingPlanterLoot
+	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot
+		or (self.Config.planters and self.PendingPlanterLoot)
 	if looting and self.SubTask == nil then
 		self.SubTask = "loot"
 	elseif not looting and self.SubTask == "loot" then
@@ -13310,7 +13123,7 @@ function App:PendingWorkPause(generation)
 			return 0.5
 		end
 	end
-	if self.PendingPlanterLoot and not self:FinishPlanterLoot(generation) then
+	if self.Config.planters and self.PendingPlanterLoot and not self:FinishPlanterLoot(generation) then
 		return 0.5
 	end
 	return nil
@@ -13443,7 +13256,8 @@ function App:SchedulerState(ran)
 	local now = os.time()
 	local last = Logic.number(self.Stats.lastRoutineCheck, now, 0, now)
 	self.Stats.lastRoutineCheck = last
-	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot or self.PendingPlanterLoot
+	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot
+		or (self.Config.planters and self.PendingPlanterLoot)
 	if not looting and self.SubTask == "loot" then
 		self.SubTask = nil -- loot finished: its limit stops counting (the loot task itself only runs while some is left)
 	end
@@ -13547,8 +13361,6 @@ function App:CancelTask(kind)
 	self.ActiveTask, self.ActiveTarget, self.SubTask, self.DiggingSprout = nil, nil, nil, nil
 	self.BlessingBusy = false -- set only while the blessing step runs; left set, every later hop would wait for it
 	self:CancelMovement()
-	self:DestroyPlatform()
-	self:DestroyBossRamp()
 	if self.Converting then
 		self:StopConversion()
 	end
@@ -13632,8 +13444,7 @@ function App:Start()
 				break
 			end
 			self:CancelMovement()
-			self:DestroyPlatform()
-			if not ok then
+				if not ok then
 				self.ActiveTask, self.DiggingSprout = nil, nil
 				self:SetStatus("Recovering from an error")
 				self:Log(message)
@@ -13837,8 +13648,6 @@ function App:Stop(reason)
 	self.DiggingSprout = nil
 	self.Generation += 1
 	self:CancelMovement()
-	self:DestroyPlatform()
-	self:DestroyBossRamp()
 	local _, humanoid = self:Character()
 	self:ApplyWalkSpeed(humanoid)
 	if self.Converting then
@@ -13888,8 +13697,6 @@ function App:Unload(reason)
 		pcall(self.PartRemoved.Disconnect, self.PartRemoved)
 	end
 	pcall(self.CancelMovement, self)
-	pcall(self.DestroyPlatform, self)
-	pcall(self.DestroyBossRamp, self)
 	pcall(self.RestorePerformance, self)
 	pcall(self.RestoreWalkMass, self)
 	local _, humanoid = self:Character()
@@ -13976,64 +13783,25 @@ function App:RestoreWalkMass(part)
 end
 
 function App:ApplyWalkMass(character, enabled)
-	if not enabled or not character then
-		self:RestoreWalkMass()
-		return
-	end
-	local parts = self:CharacterParts(character)
-	self.WalkMassChanges = self.WalkMassChanges or {}
-	for part in pairs(parts) do
-		if part.Parent then
-			local state = self.WalkMassChanges[part]
-			local original = part.CustomPhysicalProperties
-			if
-				not state
-				or original ~= state.applied
-				or (state.original == nil and part.Material ~= state.material)
-			then
-				if state and original == state.applied then
-					part.CustomPhysicalProperties = state.original
-					original = state.original
-				end
-				local base = part.CurrentPhysicalProperties
-				local applied = PhysicalProperties.new(
-					math.clamp(base.Density * 3, 0.01, 100),
-					base.Friction,
-					base.Elasticity,
-					base.FrictionWeight,
-					base.ElasticityWeight
-				)
-				part.CustomPhysicalProperties = applied
-				self.WalkMassChanges[part] = { original = original, applied = applied, material = part.Material }
-			end
-		end
-	end
+	-- Preserve the avatar's normal physical properties.
+	self:RestoreWalkMass()
 end
 
 function App:ApplyWalkSpeed(humanoid)
-	if not humanoid then
-		self:RestoreWalkMass()
-		return
-	end
-	local enabled = self.Running and (self.Config.walkspeedon or self.Config.walkdynamic)
-	self:ApplyWalkMass(humanoid.Parent, enabled)
-	if enabled then
-		if self.SpeedHumanoid ~= humanoid then
-			self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = humanoid, humanoid.WalkSpeed, nil
-		elseif self.AppliedWalkSpeed and math.abs(humanoid.WalkSpeed - self.AppliedWalkSpeed) > 0.01 then
-			self.BaseWalkSpeed = humanoid.WalkSpeed
+	-- WalkSpeed is left under the game's control, including legitimate buffs/status effects.
+	self:RestoreWalkMass()
+	if self.SpeedHumanoid and self.SpeedHumanoid ~= humanoid and self.BaseWalkSpeed then
+		local previous = self.SpeedHumanoid
+		if previous.Parent and previous.Health > 0 and self.AppliedWalkSpeed
+			and math.abs(previous.WalkSpeed - self.AppliedWalkSpeed) <= 0.01 then
+			previous.WalkSpeed = self.BaseWalkSpeed
 		end
-		self.AppliedWalkSpeed = Logic.walkSpeed(self.BaseWalkSpeed, self.Config)
-		humanoid.WalkSpeed = self.AppliedWalkSpeed
-	elseif self.SpeedHumanoid == humanoid then
-		if
-			self.BaseWalkSpeed
-			and (not self.AppliedWalkSpeed or math.abs(humanoid.WalkSpeed - self.AppliedWalkSpeed) <= 0.01)
-		then
-			humanoid.WalkSpeed = self.BaseWalkSpeed
-		end
-		self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = nil, nil, nil
 	end
+	if self.SpeedHumanoid == humanoid and humanoid and self.BaseWalkSpeed and self.AppliedWalkSpeed
+		and math.abs(humanoid.WalkSpeed - self.AppliedWalkSpeed) <= 0.01 then
+		humanoid.WalkSpeed = self.BaseWalkSpeed
+	end
+	self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = nil, nil, nil
 end
 
 -- Background loops: the sprout collector, UI and save, room polls, heartbeat, dashboard polls.
@@ -14110,20 +13878,10 @@ function App:Maintenance()
 		if not character then
 			return
 		end
-		if self.Moving then
-			for part in pairs(self:CharacterParts(character)) do
-				if part.Parent then
-					if self.Collision[part] == nil then
-						self.Collision[part] = part.CanCollide
-					end
-					part.CanCollide = false
-				end
-			end
-		end
+		-- Character collision stays enabled so movement obeys normal game physics.
 		self:ApplyWalkSpeed(humanoid)
 	end)
 	self:Connect(Player.CharacterAdded, function(character)
-		self:DestroyBossRamp()
 		self.SprinklerField = nil
 		self.SpeedHumanoid, self.BaseWalkSpeed, self.AppliedWalkSpeed = nil, nil, nil
 		self:CharacterParts(character)
