@@ -1,10 +1,13 @@
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
+
+local Player = Players.LocalPlayer
 
 local CONFIG = {
     RoomKey = "bh_588365383_25d694b5723a498a9a214681",
-    RelayUrl = "[http://127.0.0.1:8787](http://127.0.0.1:8787)", -- Replace with your relay base URL
+    RelayUrl = "http://127.0.0.1:8787",
     ScanInterval = 3,
     ReportCooldown = 25
 }
@@ -20,7 +23,167 @@ local function getRoomId(key)
 end
 
 local ROOM_ID = getRoomId(CONFIG.RoomKey)
-local lastSentAt = 0
+local state = {
+    enabled = true,
+    status = "Starting...",
+    scans = 0,
+    sentCount = 0,
+    lastKind = "None",
+    lastSentAt = -9999
+}
+
+local gui = {}
+
+local function logLine(text, isWarn)
+    local stamped = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(text))
+    if isWarn then
+        warn("[VicSearcher] " .. stamped)
+    else
+        print("[VicSearcher] " .. stamped)
+    end
+
+    if gui.Log then
+        local merged = gui.Log.Text == "" and stamped or (gui.Log.Text .. "\n" .. stamped)
+        local lines = {}
+        for l in string.gmatch(merged, "[^\n]+") do
+            table.insert(lines, l)
+        end
+        while #lines > 13 do
+            table.remove(lines, 1)
+        end
+        gui.Log.Text = table.concat(lines, "\n")
+    end
+end
+
+local function setStatus(text)
+    state.status = text
+    if gui.Status then
+        gui.Status.Text = "Status: " .. text
+    end
+end
+
+local function updateStats()
+    if gui.Stats then
+        gui.Stats.Text = string.format(
+            "Scans: %d | Sent: %d | Last: %s | Job: %s",
+            state.scans,
+            state.sentCount,
+            state.lastKind,
+            string.sub(tostring(game.JobId), 1, 8)
+        )
+    end
+end
+
+local function buildGui()
+    local parent = CoreGui
+    if not pcall(function() return parent:FindFirstChildOfClass("Folder") end) then
+        parent = Player and Player:WaitForChild("PlayerGui")
+    end
+    if not parent then return end
+
+    local existing = parent:FindFirstChild("VicSearcherGui")
+    if existing then
+        existing:Destroy()
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "VicSearcherGui"
+    sg.ResetOnSpawn = false
+    sg.Parent = parent
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 365, 0, 225)
+    frame.Position = UDim2.new(0, 16, 0.2, 0)
+    frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -105, 0, 26)
+    title.Position = UDim2.new(0, 10, 0, 6)
+    title.BackgroundTransparency = 1
+    title.Text = "Vicious Searcher Alt"
+    title.TextColor3 = Color3.fromRGB(245, 247, 250)
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = frame
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 84, 0, 24)
+    btn.Position = UDim2.new(1, -94, 0, 8)
+    btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+    btn.Text = "ACTIVE"
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Parent = frame
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local statusLbl = Instance.new("TextLabel")
+    statusLbl.Size = UDim2.new(1, -20, 0, 18)
+    statusLbl.Position = UDim2.new(0, 10, 0, 35)
+    statusLbl.BackgroundTransparency = 1
+    statusLbl.Text = "Status: " .. state.status
+    statusLbl.TextColor3 = Color3.fromRGB(125, 205, 255)
+    statusLbl.Font = Enum.Font.GothamSemibold
+    statusLbl.TextSize = 12
+    statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    statusLbl.Parent = frame
+
+    local statsLbl = Instance.new("TextLabel")
+    statsLbl.Size = UDim2.new(1, -20, 0, 18)
+    statsLbl.Position = UDim2.new(0, 10, 0, 54)
+    statsLbl.BackgroundTransparency = 1
+    statsLbl.TextColor3 = Color3.fromRGB(180, 185, 195)
+    statsLbl.Font = Enum.Font.Code
+    statsLbl.TextSize = 11
+    statsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statsLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    statsLbl.Parent = frame
+
+    local logLbl = Instance.new("TextLabel")
+    logLbl.Size = UDim2.new(1, -20, 1, -82)
+    logLbl.Position = UDim2.new(0, 10, 0, 76)
+    logLbl.BackgroundColor3 = Color3.fromRGB(14, 16, 20)
+    logLbl.BorderSizePixel = 0
+    logLbl.Text = ""
+    logLbl.TextColor3 = Color3.fromRGB(215, 220, 230)
+    logLbl.Font = Enum.Font.Code
+    logLbl.TextSize = 11
+    logLbl.TextXAlignment = Enum.TextXAlignment.Left
+    logLbl.TextYAlignment = Enum.TextYAlignment.Top
+    logLbl.TextWrapped = true
+    logLbl.Parent = frame
+    Instance.new("UICorner", logLbl).CornerRadius = UDim.new(0, 6)
+
+    btn.MouseButton1Click:Connect(function()
+        state.enabled = not state.enabled
+        if state.enabled then
+            btn.Text = "ACTIVE"
+            btn.BackgroundColor3 = Color3.fromRGB(46, 160, 67)
+            setStatus("Scanning...")
+            logLine("Searcher resumed.")
+        else
+            btn.Text = "PAUSED"
+            btn.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
+            setStatus("Paused")
+            logLine("Searcher paused.")
+        end
+    end)
+
+    gui.Status = statusLbl
+    gui.Stats = statsLbl
+    gui.Log = logLbl
+    updateStats()
+end
+
+buildGui()
+logLine("Room: " .. ROOM_ID .. " | Relay: " .. CONFIG.RelayUrl)
 
 local function findViciousInServer()
     local monsters = Workspace:FindFirstChild("Monsters")
@@ -48,7 +211,7 @@ local function sendEnvelope(payload)
     local endpoint = string.format("%s/%s", CONFIG.RelayUrl, ROOM_ID)
     local body = HttpService:JSONEncode(payload)
 
-    local ok, err = pcall(function()
+    local ok, res = pcall(function()
         if syn and syn.request then
             return syn.request({
                 Url = endpoint,
@@ -75,26 +238,52 @@ local function sendEnvelope(payload)
         end
     end)
 
-    return ok, err
+    if not ok then
+        return false, tostring(res)
+    end
+
+    if type(res) == "table" and res.StatusCode and (res.StatusCode < 200 or res.StatusCode >= 300) then
+        return false, "HTTP " .. tostring(res.StatusCode)
+    end
+
+    return true, nil
 end
 
 task.spawn(function()
-    print("[VicSearcher] Room:", ROOM_ID, "| Job:", game.JobId)
     while true do
-        local found, kind = findViciousInServer()
-        if found and (os.clock() - lastSentAt) >= CONFIG.ReportCooldown then
-            local ok, err = sendEnvelope({
-                type = "vic",
-                kind = kind,
-                job = game.JobId,
-                ts = os.time()
-            })
-            if ok then
-                lastSentAt = os.clock()
-                print("[VicSearcher] Sent Vicious (" .. tostring(kind) .. ") for Job:", game.JobId)
+        if state.enabled then
+            state.scans += 1
+            local found, kind = findViciousInServer()
+            local sinceLast = os.clock() - state.lastSentAt
+
+            if found then
+                if sinceLast >= CONFIG.ReportCooldown then
+                    setStatus("Sending " .. tostring(kind) .. " report...")
+                    local ok, err = sendEnvelope({
+                        type = "vic",
+                        kind = kind,
+                        job = game.JobId,
+                        ts = os.time()
+                    })
+                    if ok then
+                        state.lastSentAt = os.clock()
+                        state.sentCount += 1
+                        state.lastKind = kind
+                        setStatus("Sent " .. kind .. " (" .. string.sub(tostring(game.JobId), 1, 8) .. ")")
+                        logLine("Sent " .. kind .. " for Job: " .. tostring(game.JobId))
+                    else
+                        setStatus("Send failed")
+                        logLine("Send failed: " .. tostring(err), true)
+                    end
+                else
+                    local rem = math.ceil(CONFIG.ReportCooldown - sinceLast)
+                    setStatus("Found " .. tostring(kind) .. " (cooldown " .. rem .. "s)")
+                end
             else
-                warn("[VicSearcher] Send failed:", tostring(err))
+                setStatus("Scanning (none found)")
             end
+
+            updateStats()
         end
         task.wait(CONFIG.ScanInterval)
     end
