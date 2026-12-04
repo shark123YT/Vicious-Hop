@@ -12211,8 +12211,8 @@ function UI:BuildSidebar()
 		Color = ColorSequence.new(Color3.fromRGB(128, 145, 255), Color3.fromRGB(92, 64, 240)),
 	}, badge)
 	self.Brand = self:Icon(badge, "", { AnchorPoint = Vector2.zero, Size = UDim2.fromScale(1, 1) })
-	self:Label(sidebar, "Najlepszy skrypt w glinie btw", { FontFace = font("Bold"), Position = UDim2.fromOffset(47, 11), Size = UDim2.new(1, -52, 0, 16) })
-	self:Label(sidebar, "jebac oneta", {
+	self:Label(sidebar, "jebac oneta", { FontFace = font("Bold"), Position = UDim2.fromOffset(47, 11), Size = UDim2.new(1, -52, 0, 16) })
+	self:Label(sidebar, "btw", {
 		TextSize = 13,
 		TextColor3 = T.Faint,
 		Position = UDim2.fromOffset(47, 27),
