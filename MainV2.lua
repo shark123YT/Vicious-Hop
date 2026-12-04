@@ -396,7 +396,7 @@ function App:AttackViciousBee(vicious)
 			pcall(function()
 				hrp.CFrame = vicHrp.CFrame + Vector3.new(0, 3, 0)
 			end)
-			task.wait(0.5)
+			task.wait(0.2)
 		end
 		self:SetStatus("Vicious Bee defeated!")
 	end
@@ -434,12 +434,11 @@ function App:PollAltFindings()
 		for line in res.Body:gmatch("[^\r\n]+") do
 			local ok, envelope = pcall(HttpService.JSONDecode, HttpService, line)
 			if ok and type(envelope) == "table" and type(envelope.id) == "string" then
-				self.LastCursor = envelope.id -- update cursor so we don't re-read old findings
+				self.LastCursor = envelope.id
 				if type(envelope.message) == "string" then
 					local decoded, message = pcall(HttpService.JSONDecode, HttpService, envelope.message)
 					if decoded and type(message) == "table" then
-						-- Captures both direct alt pushes and general findings with a valid job id
-						if message.job and message.job ~= game.JobId then
+						if message.t == "vic" and message.job and message.job ~= game.JobId then
 							return message.job
 						end
 					end
@@ -463,11 +462,17 @@ function App:MainLoop()
 	self:ClaimHive(gen)
 
 	while self:IsRunning(gen) do
+		-- STRICT LOCK: If a Vicious Bee exists in the current server, lock down and do NOT poll or teleport.
 		local vicious = self:GetViciousBee()
 		if vicious then
-			self:SetStatus("Vicious Bee found! Engaging...")
-			self:AttackViciousBee(vicious)
+			self:SetStatus("Vicious Bee active! Locking focus to defeat it...")
+			while self:GetViciousBee() and self:IsRunning(gen) do
+				self:AttackViciousBee(vicious)
+				task.wait(0.5)
+			end
+			self:SetStatus("Vicious Bee defeated! Resuming scanning...")
 		else
+			-- Only poll and check for alt findings if there is NO active Vicious Bee right now
 			self:SetStatus("Checking alt signals from relay...")
 			local targetJob = self:PollAltFindings()
 			if targetJob then
@@ -482,7 +487,7 @@ function App:MainLoop()
 			self:ClaimHive(gen)
 		end
 		
-		task.wait(3.0)
+		task.wait(1.0)
 	end
 end
 
