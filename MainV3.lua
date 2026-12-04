@@ -5777,6 +5777,89 @@ function App:OwnHive()
 	return nil
 end
 
+local PathfindingService = game:GetService("PathfindingService")
+local Players = game:GetService("Players")
+
+function App:GetCharacterParts()
+	local player = Players.LocalPlayer
+	local character = player and player.Character
+	if not character then
+		return nil, nil, nil
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not rootPart then
+		return nil, nil, nil
+	end
+
+	return character, humanoid, rootPart
+end
+
+function App:MoveToPath(targetPos, generation)
+	local character, humanoid, rootPart = self:GetCharacterParts()
+	if not character or not humanoid or not rootPart then
+		return false
+	end
+
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2.5,
+		AgentHeight = 5,
+		AgentCanJump = true,
+	})
+
+	local ok = pcall(function()
+		path:ComputeAsync(rootPart.Position, targetPos)
+	end)
+	if not ok or path.Status ~= Enum.PathStatus.Success then
+		return false
+	end
+
+	local waypoints = path:GetWaypoints()
+	for i = 2, #waypoints do
+		if not self:IsRunning(generation) or self:OwnHive() then
+			return false
+		end
+
+		character, humanoid, rootPart = self:GetCharacterParts()
+		if not character or not humanoid or not rootPart then
+			return false
+		end
+
+		local waypoint = waypoints[i]
+		if waypoint.Action == Enum.PathWaypointAction.Jump then
+			humanoid.Jump = true
+		end
+
+		humanoid:MoveTo(waypoint.Position)
+
+		local reached = false
+		local moveFinishedConn = humanoid.MoveToFinished:Connect(function(success)
+			reached = success
+		end)
+
+		local deadline = os.clock() + 4
+		while not reached and os.clock() < deadline do
+			if not self:IsRunning(generation) then
+				moveFinishedConn:Disconnect()
+				return false
+			end
+			if (rootPart.Position - waypoint.Position).Magnitude <= 4 then
+				reached = true
+				break
+			end
+			task.wait(0.05)
+		end
+
+		moveFinishedConn:Disconnect()
+		if not reached then
+			return false
+		end
+	end
+
+	return (rootPart.Position - targetPos).Magnitude <= 7
+end
+
 function App:ClaimHive(generation)
 	if self:OwnHive() then
 		return true
@@ -5792,7 +5875,7 @@ function App:ClaimHive(generation)
 			local platform = hive:FindFirstChild("Platform")
 			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
 			if owner and not owner.Value and platform and id then
-				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, true) then
+				if self:MoveToPath(platform.Position + Vector3.new(0, 2.5, 0), generation) then
 					for _ = 1, 3 do
 						if not self:IsRunning(generation) then
 							return false
