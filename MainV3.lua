@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.41-hive-direct-walk"
+getgenv()._bhMainRelease = "2.15.43-vic-arrival-health-lock"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -286,6 +286,10 @@ function Logic.pickTask(state)
 		return "wait"
 	elseif state.event and state.eventStar then
 		return "report"
+	elseif state.forceReport and state.event then
+		return "report"
+	elseif state.forceReport then
+		return "idle"
 	elseif state.loot then
 		return "loot"
 	end
@@ -1238,6 +1242,8 @@ local Defaults = {
 	priorityspr = 6,
 	prioritywnd = 4,
 	starpriority = false, -- legacy setting; per-target star buttons replace the old global switch
+	vicHealthCheck = true, -- after joining a reported Vicious server, reject a bee at/below the configured health percentage
+	vicMinHealthPercent = 50,
 	prioritysprBasic = 0,
 	prioritysprRare = 0,
 	prioritysprMoon = 0,
@@ -1432,6 +1438,7 @@ local Ranges = {
 	priorityvic10 = { 0, 10 },
 	priorityvic11 = { 0, 10 },
 	priorityvic12 = { 0, 10 },
+	vicMinHealthPercent = { 1, 100 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
 	clickrate = { 0.05, 2 },
@@ -1686,7 +1693,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.41-hive-direct-walk",
+	Version = "2.15.43-vic-arrival-health-lock",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6561,6 +6568,36 @@ function App:FindViciousThorn(expectedField)
 	return nil
 end
 
+-- Find the exact Vicious Bee a searcher reported, rather than accepting a different local bee.
+-- The searcher report includes level, gifted state and field; these are all checked where available.
+function App:FindReportedVicious(take)
+	if type(take) ~= "table" or take.kind ~= "vic" then
+		return nil
+	end
+	local monsters = workspace:FindFirstChild("Monsters")
+	local zones = workspace:FindFirstChild("FlowerZones")
+	local expectedField = type(take.field) == "string" and zones and zones:FindFirstChild(take.field) or nil
+	for _, monster in ipairs(monsters and monsters:GetChildren() or {}) do
+		if monster.Name:find("Vicious Bee", 1, true) then
+			local level = self:MonsterLevel(monster)
+			local gifted = monster.Name:find("Gifted", 1, true) ~= nil
+			local position = self:Position(monster)
+			local field = position and self:Field(position, true) or nil
+			if not field and expectedField then
+				field = expectedField
+			end
+			local levelMatches = take.lvl == nil or level == take.lvl
+			local giftedMatches = gifted == (take.gifted == true)
+			local fieldMatches = not expectedField or field == expectedField
+			local humanoid = monster:FindFirstChildOfClass("Humanoid")
+			if levelMatches and giftedMatches and fieldMatches and field and position and humanoid then
+				return monster, field, level, gifted, humanoid
+			end
+		end
+	end
+	return nil
+end
+
 function App:FindVicious(expectedField, unfiltered)
 	local monsters = workspace:FindFirstChild("Monsters")
 	local best, bestField, bestLevel, bestGifted, bestPriority, bestLevelPriority
@@ -7959,7 +7996,7 @@ end
 function App:HigherPriorityThan(kind, details)
 	-- Numeric priorities are a queue, not an interrupt: let the active target finish.
 	-- A different local starred target may take over at the next safe movement boundary.
-	local localTarget = self:FindTarget(true)
+	local localTarget = self:FindTarget(true, true)
 	if localTarget
 		and localTarget.object ~= (self.ActiveTarget and self.ActiveTarget.object)
 		and Logic.isStarPriorityTarget(self.Config, localTarget.kind, localTarget)
@@ -13068,6 +13105,11 @@ function UI:BuildLevelPage(key, title, heading, group, levels)
 	local card = self:Card(self:Page(key, title, group), heading)
 	if key == "vicious" then
 		self:Toggle(card, "Only gifted", "giftedonly")
+		self:Toggle(card, "Check reported bee health after joining", "vicHealthCheck")
+		self:Visible(self:Slider(card, "Minimum health to accept", "vicMinHealthPercent", "", 1, 100, 1, "%"), function()
+			return App.Config.vicHealthCheck == true
+		end)
+		self:Text(card, "After claiming the hive, the Main verifies the reported Vicious Bee locally. Bees at or below this health percentage are skipped; accepted targets are locked until the fight ends. Numeric reports wait in the queue. Starred reports can still pre-empt.", T.Muted)
 	end
 	self:Stepper(card, "Min level", levels .. "min", 1, key == "vicious" and 12 or 25)
 	self:Stepper(card, "Max level", levels .. "max", 1, key == "vicious" and 12 or 25)
@@ -13656,7 +13698,19 @@ function UI:BindInput()
 	end)
 end
 
-function App:FindTarget(ignoreActiveSprout)
+function App:FindTarget(ignoreActiveSprout, ignoreArrivalLock)
+	if not ignoreArrivalLock and self.ArrivalLock then
+		local lock = self.ArrivalLock
+		local humanoid = lock.object and lock.object.Parent and lock.object:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.Health > 0 and lock.field and lock.field.Parent then
+			return {
+				kind = "vic", object = lock.object, field = lock.field, level = lock.level,
+				gifted = lock.gifted, arrivalLocked = true,
+				priority = Logic.targetPriority(self.Config, "vic", { level = lock.level, gifted = lock.gifted }),
+			}
+		end
+		self.ArrivalLock = nil
+	end
 	local candidates = {}
 	local active = self.ActiveSprout
 	if active and not ignoreActiveSprout and active.object and active.object.Parent then
@@ -13791,6 +13845,7 @@ local TAKE_PROGRESS = { vic = "kills", spr = "sprouts", wnd = "windy", mon = "mo
 local TAKE_GONE_SECONDS = 20
 local TAKE_TIMEOUT_SECONDS = 280 -- a lost fight this long ran out of time (Vicious and sprout passes stop at 300 s)
 local TAKE_LOOK_SECONDS = 10 -- after arriving, wait this long for the reported target before anything else
+local VICIOUS_ARRIVAL_FIND_SECONDS = 8 -- after the hive is claimed, allow the reported Vicious Bee to replicate locally
 local TAKE_LABELS = { vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" }
 
 function App:NoteTake(outcome)
@@ -13815,6 +13870,8 @@ end
 function App:ArriveTake()
 	local take = self.Stats.take
 	self.Stats.take = nil
+	self.ArrivalLock = nil
+	self.ForceNextReport = false
 	if type(take) ~= "table" or type(take.job) ~= "string" or (take.room and take.room ~= self.Config.room) then
 		return
 	end
@@ -13823,7 +13880,11 @@ function App:ArriveTake()
 		return
 	end
 	local age = tonumber(take.reported) and math.clamp(os.time() - take.reported, 0, 3600) or nil
-	self.Take = { kind = take.kind, arrived = os.clock(), age = age, lvl = tonumber(take.lvl), gifted = take.gifted == true }
+	self.Take = {
+		kind = take.kind, arrived = os.clock(), age = age,
+		lvl = tonumber(take.lvl), gifted = take.gifted == true, field = take.field,
+		job = take.job,
+	}
 	-- Hop decision to arrival (plan target: under 12 s median), summed as hopsum / hops.
 	if tonumber(take.sent) then
 		local takes = type(self.Stats.s.takes) == "table" and self.Stats.s.takes or {}
@@ -13942,6 +14003,9 @@ function App:FightTarget(target, generation)
 		self:FightMondo(target.object, target.field, generation)
 	end
 	self.ActiveTask, self.ActiveTarget = nil, nil
+	if self.ArrivalLock and self.ArrivalLock.object == target.object then
+		self.ArrivalLock = nil
+	end
 	recordTake()
 end
 
@@ -13949,9 +14013,10 @@ end
 -- one (plan target: under 30 s), from the first loop pass that saw a matching report to this hop.
 function App:TakeReport(event, generation)
 	-- A searcher holding a slot in a full server leaves when it sees our take message.
+	self.ForceNextReport = false
 	self.HopHold = event.hold == true
 	self.Stats.take = { job = event.job, kind = event.kind, reported = event.last, sent = os.time(), room = self.Config.room,
-		lvl = event.lvl, gifted = event.gifted or nil }
+		lvl = event.lvl, gifted = event.gifted or nil, field = event.field }
 	if self.ReportWaitingSince then
 		local takes = type(self.Stats.s.takes) == "table" and self.Stats.s.takes or {}
 		takes.waitsum = Logic.number(takes.waitsum, 0, 0) + math.floor(os.clock() - self.ReportWaitingSince + 0.5)
@@ -13989,6 +14054,70 @@ function App:WaitOrHopAlone(generation)
 	end
 end
 
+-- After the hive is claimed, verify the exact reported Vicious Bee in this server.
+-- A low-health or missing target is recorded as rejected so the scheduler can take the next searcher report.
+function App:ValidateArrivedVicious(generation)
+	local take = self.Take
+	if not take or take.kind ~= "vic" then
+		return true
+	end
+	local deadline = os.clock() + VICIOUS_ARRIVAL_FIND_SECONDS
+	local monster, field, level, gifted, humanoid
+	repeat
+		if not self:IsRunning(generation) then
+			return false
+		end
+		monster, field, level, gifted, humanoid = self:FindReportedVicious(take)
+		local healthReady = humanoid and humanoid.Health > 0
+		local maxHealthReady = self.Config.vicHealthCheck ~= true or (humanoid and humanoid.MaxHealth > 0)
+		if monster and healthReady and maxHealthReady then
+			break
+		end
+		task.wait(0.2)
+	until os.clock() >= deadline
+
+	if not monster or not humanoid or not monster.Parent or humanoid.Health <= 0 then
+		self.ForceNextReport = true
+		self.Room.skipped = self.Room.skipped or {}
+		self.Room.skipped[self.Job] = os.time()
+		self:SetStatus("Reported Vicious Bee is not alive here; checking the next report")
+		self:Log(("Rejected Vicious report: level %s%s was not found alive after the hive claim"):format(
+			tostring(take.lvl or "?"), take.gifted and " gifted" or ""))
+		self:NoteTake("gone")
+		return false
+	end
+
+	local healthPercent
+	if humanoid.MaxHealth > 0 then
+		healthPercent = math.clamp(humanoid.Health / humanoid.MaxHealth * 100, 0, 100)
+	end
+	if self.Config.vicHealthCheck == true then
+		local threshold = Logic.number(self.Config.vicMinHealthPercent, 50, 0, 100)
+		if healthPercent == nil or healthPercent <= threshold then
+			self.Completed[monster] = true
+			self.ForceNextReport = true
+			self.Room.skipped = self.Room.skipped or {}
+			self.Room.skipped[self.Job] = os.time()
+			self:SetStatus(("Skipping level %d Vicious Bee (%.0f%% health; minimum %.0f%%)"):format(
+				level, healthPercent or 0, threshold))
+			self:Log(("Rejected Vicious report: level %d%s had %.0f%% health (required above %.0f%%)"):format(
+				level, gifted and " gifted" or "", healthPercent or 0, threshold))
+			self:NoteTake("lowhealth")
+			return false
+		end
+	end
+
+	self.ArrivalLock = {
+		object = monster, field = field, level = level, gifted = gifted,
+		job = self.Job, acceptedAt = os.clock(), healthPercent = healthPercent,
+	}
+	self.ForceNextReport = false
+	self:SetStatus(("Accepted level %d Vicious Bee (%s health)"):format(level, healthPercent and ("%.0f%%"):format(healthPercent) or "check disabled"))
+	self:Log(("Accepted reported Vicious Bee: level %d%s%s"):format(
+		level, gifted and " gifted" or "", healthPercent and (" at %.0f%% health"):format(healthPercent) or ""))
+	return true
+end
+
 -- Steps every run starts with in a new server: wait for the game data, pick up a report taken before the
 -- teleport, and leave at once if matchmaking put us back somewhere just visited. False when the data never came.
 function App:ArriveRun(generation)
@@ -14007,6 +14136,10 @@ function App:ArriveRun(generation)
 		if not self:ClaimHive(generation) and self:IsRunning(generation) then
 			self:Log("No hive was claimed on arrival; the scheduler will retry when a target needs one")
 		end
+	end
+	if self:IsRunning(generation) and not self.Hopping and self:OwnHive()
+		and self.Take and self.Take.kind == "vic" then
+		self:ValidateArrivedVicious(generation)
 	end
 	return true
 end
@@ -14049,8 +14182,13 @@ function App:SchedulerState(ran)
 		pcall(self.PrunePerformance, self)
 		pcall(self.PruneObjectMaps, self)
 	end
-	local target = not self.Hopping and self:FindTarget() or nil
+	local target = not self.Hopping and not self.ForceNextReport and self:FindTarget() or nil
 	local event = not self.Hopping and self.Config.room ~= "" and Backend:NextEvent() or nil
+	-- Once a reported Vicious has passed the arrival/health check, finish that fight before
+	-- considering numeric reports. The separate star interrupt path remains active in combat.
+	if self.ArrivalLock and event and not Logic.isStarPriorityTarget(self.Config, event.kind, event) then
+		event = nil
+	end
 	local targetPriority = target and Logic.targetPriority(self.Config, target.kind, target) or 0
 	local activeSproutPriority = self.ActiveSprout and Logic.targetPriority(self.Config, "spr", { rarity = self.ActiveSprout.kind }) or 0
 	local eventPriority = event and Logic.targetPriority(self.Config, event.kind, event) or 0
@@ -14075,6 +14213,7 @@ function App:SchedulerState(ran)
 		ownHive = target ~= nil and self:OwnHive(),
 		looking = self.Take ~= nil and os.clock() - self.Take.arrived < TAKE_LOOK_SECONDS,
 		event = event and event.kind, eventPriority = eventPriority, eventStar = eventStar,
+		forceReport = self.ForceNextReport == true,
 		routineDue = now - last >= ROUTINE_INTERVAL,
 		choresRan = ran.chores, bossesRan = ran.bosses, targetInfo = target, eventInfo = event,
 	}
@@ -14094,6 +14233,9 @@ function App:RunPicked(kind, state, generation, ran)
 			pause = self:PendingWorkPause(generation) or 0
 		elseif kind == "claim" then
 			if self:ClaimHive(generation) then
+				if self.Take and self.Take.kind == "vic" and not self.ArrivalLock then
+					self:ValidateArrivedVicious(generation)
+				end
 				pause = 0
 			elseif self:IsRunning(generation) then
 				self:SetStatus("Found a target but no hive is available")
@@ -14168,6 +14310,8 @@ function App:CancelTask(kind)
 		pcall(task.cancel, thread)
 	end
 	self.ActiveTask, self.ActiveTarget, self.SubTask, self.DiggingSprout = nil, nil, nil, nil
+	self.ArrivalLock = nil
+	self.ForceNextReport = false
 	self.BlessingBusy = false -- set only while the blessing step runs; left set, every later hop would wait for it
 	self:CancelMovement()
 	if self.Converting then
