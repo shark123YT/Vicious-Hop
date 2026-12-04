@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.37-oil-star-level-priority"
+getgenv()._bhMainRelease = "2.15.38-individual-target-stars"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -295,8 +295,8 @@ function Logic.pickTask(state)
 	local localPriority = math.max(activeSproutPriority, targetPriority)
 	local remotePriority = state.event and (state.eventPriority or 0) or 0
 
-	-- A report from another server pre-empts lower-priority local farming. Equal priority
-	-- stays local to avoid needless server hopping.
+	-- Numeric reports are selected at the next scheduler boundary after the active task returns.
+	-- They do not interrupt a current fight/sprout. Star reports were handled above and can pre-empt.
 	if state.event and remotePriority > localPriority then
 		return "report"
 	end
@@ -679,7 +679,10 @@ function Logic.vicAllowed(config, level, gifted)
 end
 
 function Logic.windyAllowed(config, level)
-	return Logic.levelAllowed(level, config.windymin, config.windymax)
+	if not config then
+		return Logic.levelAllowed(level, 1, 25)
+	end
+	return config.starWindy == true or Logic.levelAllowed(level, config.windymin, config.windymax)
 end
 
 function Logic.sproutAllowed(config, rarity)
@@ -700,9 +703,10 @@ Logic.SproutRank = {
 	Festive = 8,
 }
 
--- After target-type and Vicious-level priority have selected the best rank, prefer reports close to the
--- newest report in that rank. This avoids stale same-rank reports while still allowing a high level to beat
--- a lower level that was reported more recently.
+-- Searcher reports stay eligible for at most 90 seconds (1.5 minutes). Numeric priorities queue
+-- while the current target finishes; starred reports may pre-empt the current target immediately.
+Logic.REPORT_TTL = 90
+-- Within the selected priority group, prefer reports close to its newest report.
 Logic.REPORT_FRESH_GAP = 30
 
 Logic.ReportKindPriority = {
@@ -712,14 +716,31 @@ Logic.ReportKindPriority = {
 	wnd = 2,
 }
 
--- Supreme sprouts and Gifted Vicious Bees can be promoted above every ordinary target.
--- This is intentionally a separate class, not just another configurable numeric priority.
+-- Per-target star overrides. A checked star promotes only the matching target above
+-- every ordinary numeric priority. Vicious level stars apply to that level; the separate
+-- Gifted Vicious star applies only to gifted bees. Sprout stars apply to one rarity.
 function Logic.isStarPriorityTarget(config, kind, details)
-	if not config or config.starpriority ~= true or type(details) ~= "table" then
+	if type(config) ~= "table" or type(details) ~= "table" then
 		return false
 	end
-	return (kind == "vic" and details.gifted == true)
-		or (kind == "spr" and details.rarity == "Supreme")
+	if kind == "mon" then
+		return config.starMondo == true
+	elseif kind == "wnd" then
+		return config.starWindy == true
+	elseif kind == "vic" then
+		if config.starViciousAny == true or (details.gifted == true and config.starGiftedVicious == true) then
+			return true
+		end
+		local level = math.clamp(math.floor(tonumber(details.level or details.lvl) or 1), 1, 12)
+		return config["starVicious" .. tostring(level)] == true
+	elseif kind == "spr" then
+		if config.starSproutAny == true then
+			return true
+		end
+		local rarity = details.rarity
+		return type(rarity) == "string" and config["starSprout" .. rarity] == true
+	end
+	return false
 end
 
 -- Each Vicious level has its own rank. Defaults rank level 12 above 11 ... above 1;
@@ -1217,7 +1238,7 @@ local Defaults = {
 	priorityvic = 4,
 	priorityspr = 3,
 	prioritywnd = 2,
-	starpriority = true,
+	starpriority = false, -- legacy setting; per-target star buttons replace the old global switch
 	prioritysprBasic = 0,
 	prioritysprRare = 0,
 	prioritysprMoon = 0,
@@ -1352,6 +1373,22 @@ local Defaults = {
 	popups = true,
 	dashboard = true,
 }
+-- Per-target star defaults. Keep the two previous special targets starred by default,
+-- while every other level/rarity starts unstarred and can be selected independently.
+Defaults.starGiftedVicious = true
+Defaults.starSproutSupreme = true
+Defaults.starMondo = false
+Defaults.starViciousAny = false
+Defaults.starSproutAny = false
+Defaults.starWindy = false
+for level = 1, 12 do
+	Defaults["starVicious" .. tostring(level)] = false
+end
+for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
+	if Defaults["starSprout" .. rarity] == nil then
+		Defaults["starSprout" .. rarity] = rarity == "Supreme"
+	end
+end
 local SPROUT_GIVE_UP_SECONDS = 1200
 -- Atlas 1.2's Anti Lag folder, same names and order.
 local PerformanceOptions = {
@@ -1616,7 +1653,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.37-oil-star-level-priority",
+	Version = "2.15.39-priority-queue-hive-refresh",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5893,11 +5930,12 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 				humanoid:MoveTo(waypoint.Position)
 
 				local distance = (root.Position - waypoint.Position).Magnitude
-				-- Do not abandon a waypoint after three seconds. On crowded or uneven hive approaches,
-				-- the avatar may make progress more slowly than the nominal WalkSpeed predicts.
+				-- Humanoid:MoveTo times out internally after about eight seconds. Re-issue the
+				-- same waypoint before that timeout so long hive approaches do not stop halfway.
 				local travelSpeed = math.max(4, humanoid.WalkSpeed)
 				local startedAt = os.clock()
-				local deadline = startedAt + math.clamp(distance / travelSpeed * 3 + 6, 8, 20)
+				local deadline = startedAt + math.clamp(distance / travelSpeed * 2.5 + 10, 12, 30)
+				local nextMoveRefresh = startedAt + 5.5
 				local lastProgressAt, bestDistance = startedAt, distance
 				local stalled = false
 				while alive()
@@ -5905,11 +5943,16 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 					and os.clock() < deadline
 					and not (blockedAt and blockedAt <= index)
 				do
+					local now = os.clock()
+					if now >= nextMoveRefresh then
+						humanoid:MoveTo(waypoint.Position)
+						nextMoveRefresh = now + 5.5
+					end
 					local currentDistance = (root.Position - waypoint.Position).Magnitude
 					if currentDistance < bestDistance - 0.2 then
 						bestDistance = currentDistance
-						lastProgressAt = os.clock()
-					elseif os.clock() - lastProgressAt >= 7 then
+						lastProgressAt = now
+					elseif now - lastProgressAt >= 10 then
 						stalled = true
 						break
 					end
@@ -6155,7 +6198,7 @@ function App:ClaimHive(generation)
 	end
 	self:SetStatus("Finding the nearest available hive")
 	local platforms = workspace:FindFirstChild("HivePlatforms")
-	local loadDeadline = os.clock() + 10
+	local loadDeadline = os.clock() + 6
 	while not platforms and self:IsRunning(generation) and os.clock() < loadDeadline do
 		task.wait(0.25)
 		platforms = workspace:FindFirstChild("HivePlatforms")
@@ -6190,7 +6233,7 @@ function App:ClaimHive(generation)
 	end
 
 	local candidates = scanCandidates()
-	local slotDeadline = os.clock() + 4
+	local slotDeadline = os.clock() + 3
 	while #candidates == 0 and self:IsRunning(generation) and os.clock() < slotDeadline do
 		task.wait(0.2)
 		platforms = workspace:FindFirstChild("HivePlatforms") or platforms
@@ -6307,9 +6350,11 @@ function App:ClaimHive(generation)
 			))
 			self.LastPathFailure = nil
 
-			-- MoveTo uses the map walking graph for long distances, which can route through
-			-- actual in-game cannons, then falls back to Roblox PathfindingService/Humanoid:MoveTo.
-			local reached = self:MoveTo(approach, generation, nil, 2.5, true)
+			-- Hive pads are short ground approaches. Use the native path directly instead of
+			-- sending this short trip through the long-distance map graph/cannon router; if this
+			-- side is blocked, the loop recalculates from the avatar's new position and tries
+			-- the next side. PathfindTo refreshes MoveTo while each waypoint is being traversed.
+			local reached = self:PathfindTo(approach, generation, 3.5, nil, 1)
 			local _, _, arrivedRoot = self:Character()
 			if arrivedRoot and horizontalDistance(arrivedRoot, platform) <= 9 then
 				if claimIfClose(candidate) then
@@ -7755,14 +7800,21 @@ function App:FindSprout(exclude)
 end
 
 function App:HigherPriorityThan(kind, details)
-	local currentPriority = Logic.targetPriority(self.Config, kind, details)
+	-- Numeric priorities are a queue, not an interrupt: let the active target finish.
+	-- A different local starred target may take over at the next safe movement boundary.
 	local localTarget = self:FindTarget(true)
-	if localTarget and Logic.targetPriority(self.Config, localTarget.kind, localTarget) > currentPriority then
+	if localTarget
+		and localTarget.object ~= (self.ActiveTarget and self.ActiveTarget.object)
+		and Logic.isStarPriorityTarget(self.Config, localTarget.kind, localTarget)
+	then
 		return "local", localTarget
 	end
+
+	-- A starred ALT report is the only remote report allowed to interrupt an active battle.
+	-- It wins even when the current target is itself starred: the report is an explicit override.
 	local backend = self.Backend
 	local event = backend and self.Config.room ~= "" and backend:NextEvent() or nil
-	if event and Logic.targetPriority(self.Config, event.kind, event) > currentPriority then
+	if event and Logic.isStarPriorityTarget(self.Config, event.kind, event) then
 		return "report", event
 	end
 	return nil
@@ -7783,8 +7835,8 @@ function App:MakePriorityInterrupt(kind, details)
 		if target then
 			winner = target
 			local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[target.kind] or target.kind
-			self:SetStatus("Yielding to higher-priority " .. label)
-			self:Log(("Priority switch: %s has priority over %s (%s)"):format(label, kind, source or "target"))
+			self:SetStatus("Yielding immediately to starred " .. label)
+			self:Log(("Star-priority switch: %s pre-empts %s (%s)"):format(label, kind, source or "target"))
 			return true
 		end
 		return false
@@ -7882,7 +7934,7 @@ function App:FarmSprout(sprout, field, kind, generation)
 		self.ActiveSprout = nil
 		self.DiggingSprout = nil
 		local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[yielded.kind] or yielded.kind
-		self:SetStatus("Yielding sprout to higher-priority " .. label)
+		self:SetStatus("Yielding sprout immediately to starred " .. label)
 		return false
 	end
 	if not self:IsRunning(generation) or sprout.Parent then
@@ -8587,7 +8639,7 @@ function Backend:HandleEnvelope(envelope)
 			end
 		elseif message.t == "vic" or message.t == "spr" or message.t == "wnd" or message.t == "mon" then
 			local age = math.max(0, now - timestamp)
-			if age < 270 then
+			if age < Logic.REPORT_TTL then
 				room.events[message.job .. ":" .. message.t .. ":" .. (type(message.field) == "string" and message.field:sub(
 					1,
 					80
@@ -8631,11 +8683,11 @@ function Backend:CountReport(outcome)
 	stats.takes = takes
 end
 
--- Forgets room state that is too old, or beyond its cap.
+-- Forgets target reports after 90 seconds, plus other room state when it is too old or beyond its cap.
 function Backend:ExpireRoom(room)
 	local now = os.time()
 	for job, event in pairs(room.events) do
-		if now - event.last > 270 then
+		if now - event.last >= Logic.REPORT_TTL then
 			room.events[job] = nil
 			self:CountReport("expired")
 		end
@@ -8766,7 +8818,7 @@ function Backend:SearchersActive()
 	-- A report from another account in the last 2 minutes also proves searchers are working, even if
 	-- their "here" check-ins were missed.
 	for _, event in pairs(App.Room.events) do
-		if event.by ~= Player.Name and now - (tonumber(event.last) or 0) < 120 then
+		if event.by ~= Player.Name and now - (tonumber(event.last) or 0) < Logic.REPORT_TTL then
 			return true
 		end
 	end
@@ -8785,7 +8837,7 @@ function Backend:NextEvent()
 		local field = zones and zones:FindFirstChild(event.field)
 		local matching = Logic.modeEnabled(App.Config, event.kind)
 			and event.job ~= App.Job
-			and now - event.last < 240
+			and now - event.last < Logic.REPORT_TTL
 			and (not skippedAt or now - skippedAt >= 240)
 			-- Hopping to a find in a field we are not allowed into yet would only waste the trip.
 			and (not field or App:FieldAllowed(field, event.kind == "spr" and App.Config.fieldsoff or nil))
@@ -8795,7 +8847,8 @@ function Backend:NextEvent()
 			matching = matching and (Logic.vicAllowed(App.Config, event.lvl, event.gifted)
 				or Logic.isStarPriorityTarget(App.Config, "vic", event))
 		elseif event.kind == "wnd" then
-			matching = matching and Logic.windyAllowed(App.Config, event.lvl)
+			matching = matching and (Logic.windyAllowed(App.Config, event.lvl)
+				or Logic.isStarPriorityTarget(App.Config, "wnd", event))
 		elseif event.kind == "spr" then
 			matching = matching and (Logic.sproutAllowed(App.Config, event.rarity)
 				or Logic.isStarPriorityTarget(App.Config, "spr", event))
@@ -12151,6 +12204,66 @@ function UI:Slider(card, text, key, group, minimum, maximum, step, suffix)
 	return track
 end
 
+-- Priority slider with a compact star button at its right edge. The filled star is an
+-- independent absolute-priority override for this exact target, not a second numeric rank.
+function UI:PrioritySlider(card, text, key, starKey, minimum, maximum, step, suffix)
+	local row = self:Create("Frame", {
+		Name = "PriorityRow_" .. key,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 24),
+		LayoutOrder = nextOrder(card),
+	}, card)
+	local sliderHost = self:Create("Frame", {
+		Name = "SliderHost",
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, -32, 1, 0),
+	}, row)
+	self:Slider(sliderHost, text, key, "", minimum, maximum, step, suffix)
+	local star = self:Button(row, "☆", nil, function()
+		self:Set(starKey, self:Get(starKey) ~= true)
+	end, {
+		Name = "Star_" .. starKey,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(26, 22),
+		BackgroundColor3 = T.Control,
+		TextColor3 = T.Muted,
+		TextSize = 18,
+		Radius = 5,
+	})
+	self:Bind(function()
+		local selected = self:Get(starKey) == true
+		star.Text = selected and "★" or "☆"
+		star.TextColor3 = selected and Color3.fromRGB(255, 198, 72) or T.Muted
+		star.BackgroundColor3 = selected and T.Selected or T.Control
+	end)
+	return row
+end
+
+function UI:StarToggle(card, text, key)
+	local row = self:Row(card, text, 24)
+	local star = self:Button(row, "☆", nil, function()
+		self:Set(key, self:Get(key) ~= true)
+	end, {
+		Name = "Star_" .. key,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(26, 22),
+		BackgroundColor3 = T.Control,
+		TextColor3 = T.Muted,
+		TextSize = 18,
+		Radius = 5,
+	})
+	self:Bind(function()
+		local selected = self:Get(key) == true
+		star.Text = selected and "★" or "☆"
+		star.TextColor3 = selected and Color3.fromRGB(255, 198, 72) or T.Muted
+		star.BackgroundColor3 = selected and T.Selected or T.Control
+	end)
+	return row
+end
+
 -- Full-width header button with an arrow; the option list opens directly below it inside the card,
 -- so it pushes content down instead of being clipped by the scrolling page.
 function UI:Expander(card, height)
@@ -12833,9 +12946,9 @@ function UI:BuildSproutsPage()
 		end },
 	}, 22)
 	local priorities = self:Card(page, "Rarity priorities")
-	self:Text(priorities, "0 uses the general Sprouts priority. Higher values are selected first.", T.Muted)
+	self:Text(priorities, "0 uses the general Sprouts priority. Higher values are selected first. Tap the star beside a rarity to make only that rarity override all numeric priorities.", T.Muted)
 	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
-		self:Slider(priorities, rarity, "priorityspr" .. rarity, "", 0, 5, 1, "")
+		self:PrioritySlider(priorities, rarity, "priorityspr" .. rarity, "starSprout" .. rarity, 0, 5, 1, "")
 	end
 end
 
@@ -12884,16 +12997,16 @@ function UI:BuildUtilityPage()
 	local page = self:Page("utility", "Utility")	
 	local priorities = self:Card(page, "Target priorities")
 	self:Text(priorities, "Higher values are chosen first. A higher-priority local target or alt report can interrupt a lower-priority hunt.")
-	self:Slider(priorities, "Mondo Chick", "prioritymon", "", 1, 5, 1, "")
-	self:Slider(priorities, "Vicious Bee", "priorityvic", "", 1, 5, 1, "")
-	self:Slider(priorities, "Sprouts", "priorityspr", "", 1, 5, 1, "")
-	self:Slider(priorities, "Windy Bee", "prioritywnd", "", 1, 5, 1, "")
-	self:Toggle(priorities, "Star priority: immediately take Gifted Vicious / Supreme Sprout reports", "starpriority")
-	self:Text(priorities, "Star targets override numeric priorities and the normal Vicious level / sprout rarity filters. Their target mode and field permissions must still be enabled.")
+	self:PrioritySlider(priorities, "Mondo Chick", "prioritymon", "starMondo", 1, 5, 1, "")
+	self:PrioritySlider(priorities, "Vicious Bee (all levels)", "priorityvic", "starViciousAny", 1, 5, 1, "")
+	self:PrioritySlider(priorities, "Sprouts (all rarities)", "priorityspr", "starSproutAny", 1, 5, 1, "")
+	self:PrioritySlider(priorities, "Windy Bee", "prioritywnd", "starWindy", 1, 5, 1, "")
+	self:Text(priorities, "Tap a star beside any target to make it an absolute-priority override. You can star an entire target type, a specific Vicious level, an individual sprout rarity, or Gifted Vicious only. Starred targets beat all numeric priorities and bypass their normal level/rarity filters; the target mode and field permissions must still be enabled.")
+	self:StarToggle(priorities, "Gifted Vicious Bee", "starGiftedVicious")
 	local vicLevels = self:Card(page, "Vicious level priorities")
-	self:Text(vicLevels, "Higher values are selected first. Defaults rank level 12 above 11 down to level 1; lower levels remain eligible when higher-level reports are no longer available.")
+	self:Text(vicLevels, "Higher values are selected first. Tap the star beside an individual level to make that level override all numeric priorities. Unstarred lower levels remain eligible when higher-priority reports are unavailable.")
 	for level = 12, 1, -1 do
-		self:Slider(vicLevels, ("Vicious level %d"):format(level), "priorityvic" .. tostring(level), "", 1, 12, 1, "")
+		self:PrioritySlider(vicLevels, ("Vicious level %d"):format(level), "priorityvic" .. tostring(level), "starVicious" .. tostring(level), 1, 12, 1, "")
 	end
 	local loot = self:Card(page, "Loot collection")
 	self:Toggle(loot, "Farm precise targets", "farmprecise")
