@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.27-pinned-loader"
+getgenv()._bhMainRelease = "2.15.28-hive-path"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.27-pinned-loader",
+	Version = "2.15.28-hive-path",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5635,17 +5635,31 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 				humanoid:MoveTo(waypoint.Position)
 
 				local distance = (root.Position - waypoint.Position).Magnitude
-				local travelSpeed = math.max(8, humanoid.WalkSpeed)
-				local deadline = os.clock() + math.clamp(distance / travelSpeed * 2 + 2, 3, 12)
+				-- Do not abandon a waypoint after three seconds. On crowded or uneven hive approaches,
+				-- the avatar may make progress more slowly than the nominal WalkSpeed predicts.
+				local travelSpeed = math.max(4, humanoid.WalkSpeed)
+				local startedAt = os.clock()
+				local deadline = startedAt + math.clamp(distance / travelSpeed * 3 + 6, 8, 20)
+				local lastProgressAt, bestDistance = startedAt, distance
+				local stalled = false
 				while alive()
 					and (root.Position - waypoint.Position).Magnitude > waypointRadius
 					and os.clock() < deadline
 					and not (blockedAt and blockedAt <= index)
 				do
-					task.wait(0.1)
+					local currentDistance = (root.Position - waypoint.Position).Magnitude
+					if currentDistance < bestDistance - 0.2 then
+						bestDistance = currentDistance
+						lastProgressAt = os.clock()
+					elseif os.clock() - lastProgressAt >= 7 then
+						stalled = true
+						break
+					end
+					task.wait(0.05)
 				end
 
 				if not alive()
+					or stalled
 					or (blockedAt and blockedAt <= index)
 					or (root.Position - waypoint.Position).Magnitude > waypointRadius + 2
 				then
@@ -5849,7 +5863,7 @@ function App:ClaimHive(generation)
 	if self:OwnHive() then
 		return true
 	end
-	self:SetStatus("Pathfinding to an available hive")
+	self:SetStatus("Finding the nearest available hive")
 	local platforms = workspace:FindFirstChild("HivePlatforms")
 	local loadDeadline = os.clock() + 10
 	while not platforms and self:IsRunning(generation) and os.clock() < loadDeadline do
@@ -5860,38 +5874,93 @@ function App:ClaimHive(generation)
 		return false
 	end
 
-	for attempt = 1, 3 do
-		for _, hive in ipairs(platforms:GetChildren()) do
+	local _, _, initialRoot = self:Character()
+	if not initialRoot then
+		return false
+	end
+	local candidates = {}
+	for _, hive in ipairs(platforms:GetChildren()) do
+		local owner = hive:FindFirstChild("PlayerRef")
+		local reference = hive:FindFirstChild("Hive")
+		local platform = hive:FindFirstChild("Platform")
+		local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
+		if owner and not owner.Value and platform and platform:IsA("BasePart") and id then
+			candidates[#candidates + 1] = {
+				owner = owner,
+				platform = platform,
+				id = id,
+				distance = (initialRoot.Position - platform.Position).Magnitude,
+			}
+		end
+	end
+	table.sort(candidates, function(a, b)
+		return a.distance < b.distance
+	end)
+
+	for pass = 1, 2 do
+		for _, candidate in ipairs(candidates) do
 			if not self:IsRunning(generation) then
 				return false
 			end
-			local owner = hive:FindFirstChild("PlayerRef")
-			local reference = hive:FindFirstChild("Hive")
-			local platform = hive:FindFirstChild("Platform")
-			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
-			if owner and not owner.Value and platform and platform:IsA("BasePart") and id then
-				-- Walk onto the actual pad first. No CFrame movement, tweening or flight is used.
-				local standingHeight = platform.Size.Y / 2 + 3
-				local target = platform.Position + Vector3.new(0, standingHeight, 0)
-				if self:PathfindTo(target, generation, 1.5, nil, 5) then
-					-- Trigger the game's regular claim interaction after reaching the pad.
-					for _ = 1, 3 do
-						if not self:IsRunning(generation) then
-							return false
-						end
-						if self:OwnHive() then
-							return true
-						end
-						if owner.Value ~= nil then
-							break -- another player claimed this hive first
-						end
-						self:Remote("ClaimHive", id.Value)
-						task.wait(0.3)
+			if self:OwnHive() then
+				return true
+			end
+			if candidate.owner.Value ~= nil or not candidate.platform.Parent then
+				continue
+			end
+
+			local _, _, root = self:Character()
+			if not root then
+				return false
+			end
+			local platform = candidate.platform
+			local towardPlayer = Vector3.new(
+				root.Position.X - platform.Position.X,
+				0,
+				root.Position.Z - platform.Position.Z
+			)
+			if towardPlayer.Magnitude < 0.1 then
+				towardPlayer = Vector3.new(platform.CFrame.LookVector.X, 0, platform.CFrame.LookVector.Z)
+			end
+			if towardPlayer.Magnitude < 0.1 then
+				towardPlayer = Vector3.new(0, 0, -1)
+			end
+			towardPlayer = towardPlayer.Unit
+
+			-- Aim for a walkable point just outside the near edge, not the exact pad centre.
+			-- The game accepts a claim from nearby, so there is no reason to force the avatar onto scenery.
+			local halfFootprint = math.max(platform.Size.X, platform.Size.Z) * 0.5
+			local edgeOffset = math.min(halfFootprint + 0.5, 6.5)
+			local approach = platform.Position
+				+ towardPlayer * edgeOffset
+				+ Vector3.new(0, platform.Size.Y * 0.5 + 3, 0)
+
+			self:SetStatus(("Walking to nearest hive (%d studs)"):format(math.floor((root.Position - approach).Magnitude)))
+			if self:PathfindTo(approach, generation, 2.5, nil, 3) then
+				local _, _, arrivedRoot = self:Character()
+				local nearHive = arrivedRoot ~= nil
+					and Vector3.new(arrivedRoot.Position.X - platform.Position.X, 0, arrivedRoot.Position.Z - platform.Position.Z).Magnitude <= 9
+				if not nearHive then
+					continue
+				end
+				for _ = 1, 3 do
+					if not self:IsRunning(generation) then
+						return false
 					end
+					if self:OwnHive() then
+						return true
+					end
+					if candidate.owner.Value ~= nil then
+						break -- another player claimed this hive first
+					end
+					self:Remote("ClaimHive", candidate.id.Value)
+					task.wait(0.3)
 				end
 			end
 		end
-		task.wait(0.5)
+		if pass < 2 then
+			 task.wait(0.4)
+		end
 	end
 	return self:OwnHive() ~= nil
 end
