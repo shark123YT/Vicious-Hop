@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.33-vic-spike-dodge",
+	Version = "2.15.34-vic-stats-reset",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6281,6 +6281,46 @@ function App:SessionStingersPerHour()
 	local elapsed = math.max(1, os.time() - started)
 	local total = math.max(0, tonumber(session.stingers) or 0)
 	return total * 3600 / elapsed
+end
+
+-- Clears the current farming session so the Vicious kills and Stingers/hour start fresh.
+-- Lifetime totals, settings, webhook configuration, and movement state are deliberately preserved.
+function App:ResetSessionStats()
+	if type(self.Stats) ~= "table" then
+		return false
+	end
+
+	-- Flush the current session's elapsed runtime before replacing its counters.
+	if self.Running then
+		self:Save()
+	end
+
+	-- Establish a fresh inventory baseline so rewards from before this reset are not counted
+	-- as new-session Stingers. Discard delayed-reward bookkeeping from the old session as well.
+	local currentStingers
+	local inventoryOK, inventory = pcall(function()
+		return self:Inventory(true)
+	end)
+	if inventoryOK and type(inventory) == "table" then
+		currentStingers = tonumber(inventory.Stinger)
+	end
+
+	local now = os.time()
+	self.Stats.s = self:NewSession()
+	self.Stats.sessionLastActive = now
+	self.Stats.hourly = { at = now, sid = self.Stats.s.id }
+	self.Stats.pendingVicWebhook = {}
+	self.Stats.stingerLateUntil = nil
+	self.Stats.stingerLateKills = nil
+	self.Stats.stingerSeen = currentStingers
+	self.NextFreshStingers = 0
+	self.ActiveClock = os.clock()
+
+	self:Save()
+	self:RefreshControls()
+	self:Log("Session statistics reset; lifetime totals and settings were preserved")
+	self:SetStatus("Session statistics reset")
+	return true
 end
 
 -- Immediate Discord notification for each confirmed Vicious defeat. `stingers` is nil when
@@ -12442,6 +12482,17 @@ function UI:BuildSummary(card)
 	end)
 	time.Size = UDim2.new(1, 0, 0, 24)
 	time.Value.FontFace = font()
+	local rate = self:Value(card, "Vicious Stingers / hour", function()
+		return ("%.1f"):format(App:SessionStingersPerHour())
+	end)
+	rate.Size = UDim2.new(1, 0, 0, 24)
+	rate.Value.FontFace = font("Bold")
+	self:Text(card, "Reset clears current-session counters and the hourly-rate baseline. Lifetime totals and settings stay unchanged.", T.Muted)
+	self:WideButton(card, "Reset session stats", nil, function()
+		if App:ResetSessionStats() then
+			self:Feedback("Session stats cleared. Fresh Stingers/hour started.", true)
+		end
+	end, { Name = "ResetSessionStats", TextSize = 13, Size = UDim2.new(1, 0, 0, 32) })
 end
 
 function UI:BuildMainPage()
