@@ -1,7 +1,7 @@
-getgenv()._bhMainRelease = "2.15.26-walk"
+getgenv()._bhMainRelease = "2.15.27-pinned-loader"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
--- Server changes reload the published BubbleHop build through the local boot loader.
--- No key system, external UI loader, generated dispatch loops, or developer telemetry.
+-- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
+-- No local/previous-build fallback is executed. No key system or external UI loader.
 
 local PLACE_ID = 1537690962
 if game.PlaceId ~= PLACE_ID then
@@ -84,7 +84,18 @@ local QueueTeleport = queue_on_teleport
 	or (fluxus and fluxus.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local SOURCE_MARKER = "BUBBLEHOP_READABLE_BUILD_2"
-local ScriptOrigin = debug.info(1, "s")
+local CANONICAL_SOURCE_URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"
+
+-- This exact loader is queued after a server transfer. It never reads an arbitrary executor file.
+local TELEPORT_BOOTSTRAP = ([=[
+getgenv().queue = true
+local source = game:HttpGet(%q)
+local stamp = 'getgenv()._bhMainRelease = "'
+assert(type(source) == "string" and #source > 10000 and source:sub(1, #stamp) == stamp and source:find(%q, 1, true), "Rejected non-canonical BubbleHop source")
+local chunk, reason = loadstring(source)
+assert(type(chunk) == "function", reason or "BubbleHop source did not compile")
+chunk()
+]=]):format(CANONICAL_SOURCE_URL, SOURCE_MARKER)
 
 -- Pure helpers also form the boundary for configuration and persistence tests.
 local Logic = {}
@@ -1474,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.26-walk",
+	Version = "2.15.27-pinned-loader",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -1508,7 +1519,7 @@ local App = {
 	Workers = {},
 	HttpWorkers = {},
 }
-App.ReleaseURL = nil
+App.ReleaseURL = CANONICAL_SOURCE_URL
 
 -- Atlas 1.2 walking graph, compacted. Each row is one node: an optional "+gap" to its ID (default +1),
 -- its X, Y, Z offset from the previous node, then links as ID offsets. A bare offset is a two-way walk,
@@ -4906,7 +4917,7 @@ function App:RejoinStuck(generation)
 	self:SetStatus("Stuck loading. Rejoining")
 	self:Log("Stuck on Bee Swarm's loading screen; rejoining " .. (tries == 0 and "this server" or "another server"))
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -4935,7 +4946,7 @@ function App:RejoinFailedStartup()
 	end
 	self:Write(path, { n = tries + 1, at = now })
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	end
 	pcall(function()
 		if tries == 0 and game.JobId ~= "" then
@@ -8102,9 +8113,8 @@ function Backend:Command(command)
 		App:Log(ok and "Dashboard config applied" or "Dashboard config rejected: " .. tostring(reason))
 		App:Notify(ok and "Config updated from the dashboard" or "Dashboard config rejected")
 	elseif action == "update" then
-		local channel = value == "canary" and "canary" or "main"
-		local ok, reason = App:Update(channel)
-		App:Log(ok and (channel == "canary" and "Updating to the canary release" or "Updating to the latest release")
+		local ok, reason = App:Update("main")
+		App:Log(ok and "Updating from the pinned MainV3.lua source"
 			or "Update failed: " .. tostring(reason))
 	elseif action == "hop" or action == "rejoin" then
 		if App.Running then
@@ -8365,115 +8375,27 @@ function Backend:PollDashboard()
 	end
 end
 
--- Before a different build replaces the reload copy, keep the current one as the fallback the reload
--- boot runs if the new build fails to start (bad release protection).
-local PREVIOUS_SOURCE = "BubbleHop/source_readable.prev.lua"
-function App:KeepPreviousSource(newSource, current)
-	if type(current) == "string" and #current > 10000 and current ~= newSource then
-		self:Write(PREVIOUS_SOURCE, current, true)
-	end
-end
-
--- Runs at every arrival. It used to compile the whole saved script again to check it and rewrite it, even when
--- the reload boot had just started this very copy in this server; on phones that cost seconds per hop.
+-- The auto-execute file is only a thin bootstrap for the same canonical source.
+-- It deliberately does not load source snapshots or discover other files as code.
 function App:EnsureBoot()
-	local source
-	local cached = self:Read(self.SourceFile, nil, true)
-	local localBoot = Environment and Environment._bhReadableBootLoading == game.JobId
-	if self.ReleaseURL then
-		local stamped = Environment and Environment._bhMainRelease == self.Version
-		local stamp = ("getgenv()._bhMainRelease = %q\n"):format(self.Version or "")
-		local function usable(value)
-			if type(value) ~= "string" or #value <= 10000 or (stamped and value:sub(1, #stamp) ~= stamp) then
-				return false
-			end
-			local ok, chunk = pcall(loadstring, value)
-			return ok and type(chunk) == "function"
-		end
-		local running = localBoot and type(cached) == "string" and #cached > 10000
-			and (not stamped or cached:sub(1, #stamp) == stamp)
-		if running then
-			source = cached -- the copy running now: it already compiled and started
-		elseif (localBoot or stamped) and usable(cached) then
-			source = cached
-		else
-			local response = self:Request({
-				Url = self.ReleaseURL,
-				Method = "GET",
-				Headers = { ["Cache-Control"] = "no-cache", Pragma = "no-cache" },
-			})
-			if response and response.StatusCode == 200 and usable(response.Body) then
-				source = response.Body
-			elseif usable(cached) then
-				source = cached
-			end
-		end
-	else
-		local candidates = { self.SourceFile, "BubbleHop.readable.lua", "BubbleHop.release.lua" }
-		local origin = ScriptOrigin
-		if type(origin) == "string" and #origin < 1000 then
-			local path = origin:match("^@(.+)$")
-			if path then
-				table.insert(candidates, 1, path)
-			end
-		end
-		if type(origin) == "string" and #origin > 10000 and origin:find(SOURCE_MARKER, 1, true) then
-			source = origin
-		else
-			for _, path in ipairs(candidates) do
-				local candidate = self:Read(path, nil, true)
-				if type(candidate) == "string" and #candidate > 10000 and candidate:find(SOURCE_MARKER, 1, true) then
-					source = candidate
-					break
-				end
-			end
-		end
-	end
-	if source and source ~= cached then
-		self:KeepPreviousSource(source, cached)
-	end
-	if not source or (source ~= cached and not self:Write(self.SourceFile, source, true)) then
-		self:Log("Unable to save the reload loader. Check executor file permissions")
-		return false
-	end
-	local boot = [[
+	local boot = ([=[
 local environment = getgenv()
 if environment.queue == false then return end
 if environment._bhReadableBoot == game.JobId and environment.BubbleHop and environment.BubbleHop.Alive then return end
 if environment._bhReadableBootLoading == game.JobId then return end
 environment._bhReadableBootLoading = game.JobId
-local players = game:GetService("Players")
-repeat task.wait() until players.LocalPlayer
-local runfile = "BubbleHop/readable_" .. players.LocalPlayer.UserId .. ".run"
-local function running()
-    local ok, timestamp = pcall(function() return tonumber(readfile(runfile)) end)
-    return ok and timestamp and timestamp > 0 and os.time() - timestamp < 900
-end
-local reconnecting = false
-pcall(function() game:GetService("GuiService").ErrorMessageChanged:Connect(function(message)
-    if message == "" or not running() or reconnecting then return end
-    local app = environment.BubbleHop
-    if app and app.Alive and app.Running then return end
-    reconnecting = true
-    task.spawn(function()
-        while running() do
-            pcall(function() game:GetService("TeleportService"):Teleport(game.PlaceId, players.LocalPlayer) end)
-            task.wait(10)
-        end
-        reconnecting = false
-    end)
-end) end)
+local sourceUrl = %q
+local marker = %q
 task.spawn(function()
-    local identity = setthreadidentity or setidentity
-    if identity then pcall(identity, 8) end
-    -- No wait for game:IsLoaded(): compiling and starting the script overlaps with the game's own loading, and the
-    -- farm loop waits for account data, character and map itself (App:WaitGameData).
     for attempt = 1, 3 do
         if environment.queue == false then break end
         local ok, message = pcall(function()
-            local chunk, reason = loadstring(readfile("BubbleHop/source_readable.lua"))
-            assert(chunk, reason)
-            return chunk()
+            local source = game:HttpGet(sourceUrl)
+            local stamp = 'getgenv()._bhMainRelease = "'
+            assert(type(source) == "string" and #source > 10000 and source:sub(1, #stamp) == stamp and source:find(marker, 1, true), "Rejected non-canonical BubbleHop source")
+            local chunk, reason = loadstring(source)
+            assert(type(chunk) == "function", reason or "BubbleHop source did not compile")
+            chunk()
         end)
         local app = environment.BubbleHop
         if ok and app and app.Alive and app.StartupReady ~= false then
@@ -8481,60 +8403,46 @@ task.spawn(function()
             environment._bhReadableBootLoading = nil
             return
         end
-        warn("[BubbleHop] reload attempt " .. attempt .. " failed " .. tostring(message))
+        warn("[BubbleHop] canonical reload attempt " .. attempt .. " failed: " .. tostring(message))
         if attempt < 3 then task.wait(attempt) end
-    end
-    -- The new build would not start: run the previous one that did.
-    if environment.queue ~= false and isfile and isfile("BubbleHop/source_readable.prev.lua") then
-        local ok, message = pcall(function()
-            local chunk, reason = loadstring(readfile("BubbleHop/source_readable.prev.lua"))
-            assert(chunk, reason)
-            return chunk()
-        end)
-        local app = environment.BubbleHop
-        if ok and app and app.Alive and app.StartupReady ~= false then
-            warn("[BubbleHop] the new build did not start; running the previous build")
-            environment._bhReadableBoot = game.JobId
-        else
-            warn("[BubbleHop] the previous build did not start either " .. tostring(message))
-        end
     end
     environment._bhReadableBootLoading = nil
 end)
-]]
+]=]):format(CANONICAL_SOURCE_URL, SOURCE_MARKER)
+
 	if self:Read("BubbleHop/readable_boot.lua", nil, true) == boot then
 		return true
 	end
 	return self:Write("BubbleHop/readable_boot.lua", boot, true)
 end
 
--- Downloads the latest release, saves it as the reload snapshot and runs it in place of this instance.
--- channel "canary" loads BubbleHop.canary.lua next to the main file (sent by the backend's canary to a few accounts;
--- "main" sends them back). It stays loaded across hops, as the saved source is what each reload runs.
+-- Updates are accepted only from the single canonical MainV3.lua URL. No canary URL,
+-- dashboard-provided URL, local source candidate, or previous-build fallback is executable.
 function App:Update(channel)
-	if not self.ReleaseURL then
-		return false, "No release URL"
+	if channel ~= nil and channel ~= "main" then
+		return false, "Only the pinned MainV3.lua source is allowed"
 	end
-	local url = self.ReleaseURL
-	if channel == "canary" then
-		url = url:gsub("BubbleHop%.lua$", "BubbleHop.canary.lua")
+	local fetched, source = pcall(function()
+		return game:HttpGet(CANONICAL_SOURCE_URL .. "?t=" .. os.time())
+	end)
+	if not fetched then
+		return false, "Pinned GitHub fetch failed: " .. tostring(source)
 	end
-	local response = self:Request({
-		Url = url .. "?t=" .. os.time(),
-		Method = "GET",
-		Headers = { ["Cache-Control"] = "no-cache", Pragma = "no-cache" },
-	}, 20)
-	local source = response and response.StatusCode == 200 and response.Body
 	local stamp = 'getgenv()._bhMainRelease = "'
-	if type(source) ~= "string" or #source < 10000 or source:sub(1, #stamp) ~= stamp then
-		return false, "Release download failed"
+	if type(source) ~= "string"
+		or #source < 10000
+		or #source > 2097152
+		or source:sub(1, #stamp) ~= stamp
+		or not source:find(SOURCE_MARKER, 1, true)
+	then
+		return false, "Pinned MainV3.lua download failed validation"
 	end
-	local chunk = loadstring(source)
-	if type(chunk) == "function" then
-		self:KeepPreviousSource(source, self:Read(self.SourceFile, nil, true))
+	local chunk, reason = loadstring(source)
+	if type(chunk) ~= "function" then
+		return false, "Pinned MainV3.lua did not compile: " .. tostring(reason)
 	end
-	if type(chunk) ~= "function" or not self:Write(self.SourceFile, source, true) then
-		return false, "Release did not compile or could not be saved"
+	if not self:Write(self.SourceFile, source, true) then
+		return false, "Could not save the pinned source snapshot"
 	end
 	if self.Running then
 		self:Save()
@@ -8895,9 +8803,9 @@ function App:Hop(generation, destination, manual, hiveUnavailable)
 	end
 	self:Save()
 	if QueueTeleport and Environment.queue ~= false then
-		pcall(QueueTeleport, 'getgenv().queue = true loadstring(game:HttpGet("https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"))()')
+		pcall(QueueTeleport, TELEPORT_BOOTSTRAP)
 	elseif Environment.queue ~= false then
-		self:Log("Executor has no teleport queue. Put BubbleHop/readable_boot.lua in autoexec for reloads")
+		self:Log("Executor has no teleport queue. Put the generated BubbleHop/readable_boot.lua in autoexec for canonical-source reloads")
 	end
 	local fullDeadline, aborted = self:TeleportAttempts(generation, destination, reported)
 	if aborted then
