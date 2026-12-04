@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.43-vic-arrival-health-lock"
+getgenv()._bhMainRelease = "2.15.45-sprout-loot-collect-first"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -284,6 +284,10 @@ end
 function Logic.pickTask(state)
 	if state.hopping then
 		return "wait"
+	elseif state.sproutLoot then
+		-- A popped sprout's drops are already on the ground. Even a starred report must wait
+		-- until the current sprout loot pass completes, otherwise the server hop can strand them.
+		return "loot"
 	elseif state.event and state.eventStar then
 		return "report"
 	elseif state.forceReport and state.event then
@@ -1693,7 +1697,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.43-vic-arrival-health-lock",
+	Version = "2.15.45-sprout-loot-collect-first",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -9594,7 +9598,7 @@ function App:HopBlocked()
 	if
 		self.ActiveTask
 		or self.ActiveSprout
-		or self.PendingSproutLoot
+		or self.PendingSproutLoot -- never leave after a sprout pops until its drops are collected or retries exhaust
 		or self.PendingBossLoot
 		or (self.Config.planters and self.PendingPlanterLoot)
 		or self.PendingEventLoot
@@ -11061,7 +11065,10 @@ function App:AtlasLoot(field, seconds, generation, character, options)
 			reportWaiting = self.Config ~= nil and self.Config.room ~= "" and Backend ~= nil and Backend:NextEvent() ~= nil
 		end
 		local elapsed = now - started
-		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5) or (reportWaiting and elapsed >= 1)) then
+		-- A queued report must not close a sprout loot window: the sprout has already popped,
+		-- and leaving after one second strands its drops. Other loot windows retain the quick-hop rule.
+		local reportCanEndWindow = reportWaiting and not options.sprout and elapsed >= 1
+		if not pending and (elapsed >= seconds or (elapsed >= minimum and now - busy >= 2.5) or reportCanEndWindow) then
 			self:CancelMovement()
 			return self.Stats.s.tokens - collected, true
 		end
@@ -13946,9 +13953,12 @@ function App:PendingWorkPause(generation)
 		return 0.25
 	end
 	local urgentEvent = self.Config.room ~= "" and Backend:NextEvent() or nil
-	if urgentEvent and Logic.isStarPriorityTarget(self.Config, urgentEvent.kind, urgentEvent) then
+	local protectingSproutLoot = self.PendingSproutLoot ~= nil
+	if urgentEvent and Logic.isStarPriorityTarget(self.Config, urgentEvent.kind, urgentEvent) and not protectingSproutLoot then
 		self:SetStatus("Yielding pending loot to star-priority " .. (urgentEvent.kind == "vic" and "Gifted Vicious Bee" or "Supreme Sprout"))
-		return nil -- keep the pending loot for later; take the star-priority report first
+		return nil -- star reports can pre-empt ordinary loot, but never drops from a sprout already popped
+	elseif protectingSproutLoot and urgentEvent and Logic.isStarPriorityTarget(self.Config, urgentEvent.kind, urgentEvent) then
+		self:SetStatus("Collecting popped sprout loot before switching to star-priority target")
 	end
 	-- Pending loot is one sub-task with its own limit (SUBTASK_BUDGETS.loot), however many passes it takes.
 	local looting = self.PendingEventLoot or self.PendingSproutLoot or self.PendingBossLoot
@@ -13961,10 +13971,12 @@ function App:PendingWorkPause(generation)
 	if self.BlessingOwnChallenge and not self:RefreshBalloonBlessing(generation) then
 		return 0.5
 	end
-	if self.PendingEventLoot and not self:FinishEventLoot(generation) then
+	-- Sprout drops are time-sensitive and are the reason for this protection: collect them before
+	-- event loot or any queued report can cause a server change.
+	if self.PendingSproutLoot and not self:FinishSproutLoot(generation) then
 		return 0.5
 	end
-	if self.PendingSproutLoot and not self:FinishSproutLoot(generation) then
+	if self.PendingEventLoot and not self:FinishEventLoot(generation) then
 		return 0.5
 	end
 	if self.ActiveSprout then
@@ -14208,7 +14220,8 @@ function App:SchedulerState(ran)
 	end
 	local loot = self.BlessingOwnChallenge or looting
 	return {
-		hopping = self.Hopping, loot = loot ~= nil and loot ~= false, sprout = self.ActiveSprout ~= nil,
+		hopping = self.Hopping, loot = loot ~= nil and loot ~= false,
+		sproutLoot = self.PendingSproutLoot ~= nil, sprout = self.ActiveSprout ~= nil,
 		target = target and target.kind, targetPriority = targetPriority, activeSproutPriority = activeSproutPriority,
 		ownHive = target ~= nil and self:OwnHive(),
 		looking = self.Take ~= nil and os.clock() - self.Take.arrived < TAKE_LOOK_SECONDS,
