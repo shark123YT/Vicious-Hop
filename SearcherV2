@@ -1,0 +1,101 @@
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+
+local CONFIG = {
+    RoomKey = "bh_588365383_25d694b5723a498a9a214681",
+    RelayUrl = "https://YOUR_RELAY_ENDPOINT_HERE", -- Replace with your relay base URL
+    ScanInterval = 3,
+    ReportCooldown = 25
+}
+
+local function getRoomId(key)
+    local h1, h2 = 5381, 52711
+    for i = 1, #key do
+        local b = string.byte(key, i)
+        h1 = ((h1 * 33) + b) % 2147483647
+        h2 = ((h2 * 31) + b) % 2147483647
+    end
+    return string.format("vic_room_%x_%x", h1, h2)
+end
+
+local ROOM_ID = getRoomId(CONFIG.RoomKey)
+local lastSentAt = 0
+
+local function findViciousInServer()
+    local monsters = Workspace:FindFirstChild("Monsters")
+    if monsters then
+        for _, mob in ipairs(monsters:GetChildren()) do
+            if string.find(mob.Name, "Vicious Bee") then
+                return true, "Spawned"
+            end
+        end
+    end
+
+    local particles = Workspace:FindFirstChild("Particles")
+    if particles then
+        for _, obj in ipairs(particles:GetChildren()) do
+            if obj.Name == "Vicious" then
+                return true, "Stinger"
+            end
+        end
+    end
+
+    return false, nil
+end
+
+local function sendEnvelope(payload)
+    local endpoint = string.format("%s/%s", CONFIG.RelayUrl, ROOM_ID)
+    local body = HttpService:JSONEncode(payload)
+
+    local ok, err = pcall(function()
+        if syn and syn.request then
+            return syn.request({
+                Url = endpoint,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body
+            })
+        elseif http and http.request then
+            return http.request({
+                Url = endpoint,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body
+            })
+        elseif request then
+            return request({
+                Url = endpoint,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = body
+            })
+        else
+            return HttpService:PostAsync(endpoint, body, Enum.HttpContentType.ApplicationJson)
+        end
+    end)
+
+    return ok, err
+end
+
+task.spawn(function()
+    print("[VicSearcher] Room:", ROOM_ID, "| Job:", game.JobId)
+    while true do
+        local found, kind = findViciousInServer()
+        if found and (os.clock() - lastSentAt) >= CONFIG.ReportCooldown then
+            local ok, err = sendEnvelope({
+                type = "vic",
+                kind = kind,
+                job = game.JobId,
+                ts = os.time()
+            })
+            if ok then
+                lastSentAt = os.clock()
+                print("[VicSearcher] Sent Vicious (" .. tostring(kind) .. ") for Job:", game.JobId)
+            else
+                warn("[VicSearcher] Send failed:", tostring(err))
+            end
+        end
+        task.wait(CONFIG.ScanInterval)
+    end
+end)
