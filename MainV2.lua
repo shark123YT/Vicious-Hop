@@ -5576,7 +5576,7 @@ function App:AtlasWalk(target, generation, serial, interrupt)
 	return false
 end
 
--- Vicious combat needs flight even when ordinary farming movement is set to Walk.
+-- Shared waypoint mover. The legacy fly/speed arguments remain for callers, but movement is always pathfinding.
 function App:MoveTo(position, generation, fly, speed, interrupt)
 	if not self:IsRunning(generation) or (interrupt and interrupt()) then
 		return false
@@ -5592,10 +5592,6 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 		return true
 	end
 	-- Plain pathfinding only: no tweening, flying, teleporting or resetting.
-	if not self.WalkBuildLogged then
-		self.WalkBuildLogged = true
-		self:Log("Walk build active: movement uses PathfindingService only")
-	end
 	local PathfindingService = game:GetService("PathfindingService")
 	local function alive()
 		return self:IsRunning(generation)
@@ -5635,9 +5631,8 @@ function App:MoveTo(position, generation, fly, speed, interrupt)
 				end
 			end
 		else
-			self:Log("Pathfinding found no route to " .. tostring(position) .. "; walking straight at it")
-			humanoid:MoveTo(position)
-			task.wait(1)
+			-- No direct-movement fallback: retry path computation instead of walking through obstacles.
+			task.wait(0.35)
 		end
 	end
 	local arrived = alive() and (root.Position - position).Magnitude <= 6
@@ -6741,63 +6736,29 @@ function App:StartHiveConversion(hiveRef, hive, phase, platform, pollen, cancell
 end
 
 function App:ReachHive(position, generation, interrupt)
-	local interactionRadius = 9 -- Atlas accepts any position within nine studs of the hive spawn.
-	local character, humanoid, root = self:Character()
+	local interactionRadius = 9 -- The hive interaction accepts positions within nine studs of the spawn.
+	local character, _, root = self:Character()
 	if not root then
 		return false
-	end
-	if (root.Position - position).Magnitude > 24 then
-		self:MoveTo(position, generation, false, nil, interrupt)
-		if not self:BossAlive(character, generation) then
-			return false
-		end
 	end
 	local function canWalk()
 		return self:BossAlive(character, generation) and not (interrupt and interrupt())
 	end
-	if not canWalk() or (root.Position - position).Magnitude > 24 then
+	if not canWalk() then
 		return false
 	end
-	if (root.Position - position).Magnitude <= interactionRadius then
-		return true
+	-- Use the same PathfindingService waypoint mover for the full trip, including the final hive approach.
+	if (root.Position - position).Magnitude > interactionRadius then
+		if not self:MoveTo(position, generation, false, nil, interrupt) then
+			return false
+		end
 	end
-	self:CancelMovement()
-	local serial, deadline = self.MovementSerial, os.clock() + 5
-	humanoid:MoveTo(position)
-	while canWalk() and self.MovementSerial == serial and (root.Position - position).Magnitude > interactionRadius and os.clock() < deadline do
-		task.wait(0.1)
-	end
-	local arrived = canWalk() and self.MovementSerial == serial and (root.Position - position).Magnitude <= interactionRadius
-	if self.MovementSerial == serial then
-		self:CancelMovement()
-	end
-	return arrived
+	return canWalk() and (root.Position - position).Magnitude <= interactionRadius
 end
 
--- Reset when converting: farther than RESET_MIN_DISTANCE from the hive, the character is reset, since it
--- respawns at its hive faster than it flies back from a far field. Waits for the new character, then the
--- normal hive approach finishes the trip. Returns true when a reset happened and the character is back.
-local RESET_MIN_DISTANCE = 150
-function App:ResetToHive(hivePosition, generation)
-	if true then
-		return false -- disabled: always walk back to the hive
-	end
-	local character, humanoid, root = self:Character()
-	if not root or (root.Position - hivePosition).Magnitude < RESET_MIN_DISTANCE then
-		return false
-	end
-	self:CancelMovement()
-	self:SetStatus("Resetting to the hive")
-	self.ResetToHiveAt = os.clock()
-	humanoid.Health = 0
-	local deadline = os.clock() + 20
-	while self:IsRunning(generation) and os.clock() < deadline do
-		local current = self:Character()
-		if current and current ~= character then
-			return true
-		end
-		task.wait(0.25)
-	end
+-- Conversion must never reset/kill the character to return to the hive.
+-- App:Convert always returns by walking the PathfindingService route in App:ReachHive.
+function App:ResetToHive()
 	return false
 end
 
@@ -11366,7 +11327,7 @@ local UI = {
 	MaxScale = 1.5,
 	MinHeight = 200, -- smallest content height; the largest is whatever fits on screen
 	Theme = {
-		Window = Color3.fromRGB(28, 14, 24),
+		Window = Color3.fromRGB(17, 18, 23),
 		Sidebar = Color3.fromRGB(11, 12, 16),
 		Card = Color3.fromRGB(24, 26, 34),
 		StatusCard = Color3.fromRGB(27, 30, 44),
@@ -11374,8 +11335,8 @@ local UI = {
 		Tile = Color3.fromRGB(17, 18, 23),
 		Line = Color3.fromRGB(34, 37, 48),
 		Control = Color3.fromRGB(44, 47, 60),
-		Selected = Color3.fromRGB(58, 24, 44),
-		Accent = Color3.fromRGB(255, 60, 170),
+		Selected = Color3.fromRGB(29, 32, 48),
+		Accent = Color3.fromRGB(110, 128, 255),
 		Green = Color3.fromRGB(70, 200, 120),
 		Red = Color3.fromRGB(235, 110, 125),
 		Stop = Color3.fromRGB(46, 28, 34),
@@ -11383,7 +11344,7 @@ local UI = {
 		HopText = Color3.fromRGB(201, 209, 255),
 		Pill = Color3.fromRGB(35, 42, 69),
 		ModePill = Color3.fromRGB(38, 48, 78),
-		PillText = Color3.fromRGB(255, 160, 215),
+		PillText = Color3.fromRGB(170, 182, 255),
 		Discord = Color3.fromRGB(88, 101, 242),
 		Text = Color3.fromRGB(236, 238, 245),
 		Option = Color3.fromRGB(200, 200, 200),
