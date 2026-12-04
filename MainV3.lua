@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.33"
+getgenv()._bhMainRelease = "2.15.36-priority-routing"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -286,16 +286,31 @@ function Logic.pickTask(state)
 		return "wait"
 	elseif state.loot then
 		return "loot"
-	elseif state.sprout then
+	end
+
+	local activeSproutPriority = state.sprout and (state.activeSproutPriority or 0) or 0
+	local targetPriority = state.target and (state.targetPriority or 0) or 0
+	local localPriority = math.max(activeSproutPriority, targetPriority)
+	local remotePriority = state.event and (state.eventPriority or 0) or 0
+
+	-- A report from another server pre-empts lower-priority local farming. Equal priority
+	-- stays local to avoid needless server hopping.
+	if state.event and remotePriority > localPriority then
+		return "report"
+	end
+	-- Keep the existing sprout running unless a higher-ranked local target or report appears.
+	if state.sprout and activeSproutPriority >= targetPriority then
 		return "sprout"
-	elseif state.target and not state.ownHive then
+	end
+	if state.target and not state.ownHive then
 		return "claim"
 	elseif state.target then
-		-- A sprout too: chores before it (planters, blessing) only gave other players time to pop it. A full bag
-		-- is still emptied first, by the sprout farm's own conversion check.
 		return "fight"
 	elseif state.looking then
 		return "look"
+	end
+	if state.sprout then
+		return "sprout"
 	end
 	if not state.choresRan and (not state.event or state.routineDue) then
 		return "chores"
@@ -323,7 +338,12 @@ function Logic.modeEnabled(config, kind)
 	if not key then
 		return false
 	end
-	if kind ~= "mon" and config.hopvic == nil and config.hopsprouts == nil and config.hopwindy == nil then
+	local legacy = kind ~= "mon" and config.hopvic == nil and config.hopsprouts == nil and config.hopwindy == nil
+	local viciousEnabled = config.hopvic == true or (legacy and config.mode == "vichop")
+	if kind == "spr" and config.sproutfallback == true and viciousEnabled then
+		return true
+	end
+	if legacy then
 		return kind == ({ vichop = "vic", sprouts = "spr", windy = "wnd" })[config.mode]
 	end
 	return config[key] == true
@@ -684,10 +704,32 @@ Logic.REPORT_FRESH_GAP = 30
 
 Logic.ReportKindPriority = {
 	mon = 5,
-	vic = 3,
-	spr = 2,
-	wnd = 1,
+	vic = 4,
+	spr = 3,
+	wnd = 2,
 }
+
+-- Configurable target priority. The base rank decides between target types; small bonuses
+-- break ties in favour of gifted Vicious Bees and higher-rarity sprouts.
+function Logic.targetPriority(config, kind, details)
+	local defaults = Logic.ReportKindPriority
+	local key = ({ mon = "prioritymon", vic = "priorityvic", spr = "priorityspr", wnd = "prioritywnd" })[kind]
+	local base = key and Logic.number(config and config[key], defaults[kind] or 1, 1, 5) or 0
+	if kind == "spr" and details and type(details.rarity) == "string" then
+		local rarityKey = "priorityspr" .. details.rarity
+		local override = config and tonumber(config[rarityKey])
+		if override and override >= 1 and override <= 5 then
+			base = override
+		end
+	end
+	local score = base * 100
+	if kind == "vic" and details and details.gifted == true then
+		score += 1
+	elseif kind == "spr" and details then
+		score += (Logic.SproutRank[details.rarity] or 0) * 0.01
+	end
+	return score
+end
 
 -- R6: Vicious kill chances by level band and gifted state, from this account's own taken reports. A band counts
 -- only after VIC_ODDS_MIN takes; until then reports are ordered by level alone.
@@ -1133,6 +1175,22 @@ local Defaults = {
 	hopvic = true,
 	hopsprouts = false,
 	hopwindy = false,
+	-- Sprouts are a fallback while Vicious is the selected hunt, unless explicitly disabled.
+	sproutfallback = true,
+	-- Larger values win. Defaults preserve the old Mondo > Vicious > Sprout > Windy order.
+	prioritymon = 5,
+	priorityvic = 4,
+	priorityspr = 3,
+	prioritywnd = 2,
+	prioritysprBasic = 0,
+	prioritysprRare = 0,
+	prioritysprMoon = 0,
+	prioritysprGummy = 0,
+	prioritysprEpic = 0,
+	prioritysprLegendary = 0,
+	prioritysprSupreme = 0,
+	prioritysprFestive = 0,
+	prioritysprUnknown = 0,
 	sproutpriority = {},
 	hook = "",
 	uid = "",
@@ -1265,6 +1323,19 @@ local PerformanceOptions = {
 
 local Ranges = {
 	blessingminutes = { 1, 59 },
+	prioritymon = { 1, 5 },
+	priorityvic = { 1, 5 },
+	priorityspr = { 1, 5 },
+	prioritywnd = { 1, 5 },
+	prioritysprBasic = { 0, 5 },
+	prioritysprRare = { 0, 5 },
+	prioritysprMoon = { 0, 5 },
+	prioritysprGummy = { 0, 5 },
+	prioritysprEpic = { 0, 5 },
+	prioritysprLegendary = { 0, 5 },
+	prioritysprSupreme = { 0, 5 },
+	prioritysprFestive = { 0, 5 },
+	prioritysprUnknown = { 0, 5 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
 	clickrate = { 0.05, 2 },
@@ -1485,7 +1556,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.34",
+	Version = "2.15.36-priority-routing",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4963,7 +5034,7 @@ end
 -- * No data or character after LOADING_REJOIN_SECONDS: rejoin (RejoinStuck).
 -- After a hop to a searcher's report the find is gone within minutes, so the screen is hidden after
 -- LOADING_HIDE_URGENT once everything the script needs has loaded (it only covers the view; the game keeps loading).
-local LOADING_HIDE_SECONDS, LOADING_REJOIN_SECONDS, LOADING_HIDE_URGENT = 20, 75, 5
+local LOADING_HIDE_SECONDS, LOADING_REJOIN_SECONDS, LOADING_HIDE_URGENT = 5, 75, 2
 local function gameLoaded()
 	local ok, loaded = pcall(function()
 		return game:IsLoaded()
@@ -6039,25 +6110,31 @@ function App:ClaimHive(generation)
 		return false
 	end
 
-	local candidates = {}
-	for _, hive in ipairs(platforms:GetChildren()) do
-		local owner = hive:FindFirstChild("PlayerRef")
-		local reference = hive:FindFirstChild("Hive")
-		local platform = hive:FindFirstChild("Platform")
-		local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
-		if owner and owner.Value == nil and platform and platform:IsA("BasePart") and id and id.Value ~= nil then
-			candidates[#candidates + 1] = {
-				hive = hive,
-				owner = owner,
-				platform = platform,
-				id = id,
-				distance = (initialRoot.Position - platform.Position).Magnitude,
-			}
+	local function scanCandidates()
+		local found = {}
+		for _, hive in ipairs(platforms:GetChildren()) do
+			local owner = hive:FindFirstChild("PlayerRef")
+			local reference = hive:FindFirstChild("Hive")
+			local platform = hive:FindFirstChild("Platform")
+			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
+			if owner and owner.Value == nil and platform and platform:IsA("BasePart") and id and id.Value ~= nil then
+				found[#found + 1] = {
+					hive = hive, owner = owner, platform = platform, id = id,
+					distance = (initialRoot.Position - platform.Position).Magnitude,
+				}
+			end
 		end
+		table.sort(found, function(a, b) return a.distance < b.distance end)
+		return found
 	end
-	table.sort(candidates, function(a, b)
-		return a.distance < b.distance
-	end)
+
+	local candidates = scanCandidates()
+	local slotDeadline = os.clock() + 4
+	while #candidates == 0 and self:IsRunning(generation) and os.clock() < slotDeadline do
+		task.wait(0.2)
+		platforms = workspace:FindFirstChild("HivePlatforms") or platforms
+		candidates = scanCandidates()
+	end
 
 	if #candidates == 0 then
 		self:SetStatus("No unclaimed hive is currently available")
@@ -6654,7 +6731,7 @@ local VICIOUS_COMBAT_ICONS = { ["1442700745"] = true, ["1629649299"] = true }
 -- Walks into the field for a Walk fight. With the bee's position (near), it heads for a safe spot 14 studs from the
 -- bee on this player's side, so it goes straight to the fight instead of the field corner nearest the player.
 local VICIOUS_STANDOFF = 14 -- inside the bee's 20-stud targeting range, outside its 4.5-stud attack and its lunge
-function App:ApproachViciousField(field, generation, near)
+function App:ApproachViciousField(field, generation, near, interrupt)
 	local _, _, root = self:Character()
 	if not root then
 		return false
@@ -6688,11 +6765,11 @@ function App:ApproachViciousField(field, generation, near)
 		end
 	end
 	return best ~= nil and self:MoveTo(best, generation, function()
-		return not self:SafePosition(best, nil, self:ViciousSpikes())
+		return (interrupt and interrupt()) or not self:SafePosition(best, nil, self:ViciousSpikes())
 	end)
 end
 
-function App:ViciousWalkStep(field, generation, monster, enemy, myHumanoid, position, recovering)
+function App:ViciousWalkStep(field, generation, monster, enemy, myHumanoid, position, recovering, interrupt)
 	local health = myHumanoid.Health / math.max(myHumanoid.MaxHealth, 1)
 	recovering = health < (recovering and 0.65 or 0.35)
 	self:AtlasFarmStep(field, generation, {
@@ -6704,7 +6781,7 @@ function App:ViciousWalkStep(field, generation, monster, enemy, myHumanoid, posi
 		recovering = recovering,
 		skipFieldApproach = true,
 		interrupt = function()
-			return not monster.Parent or enemy.Health <= 0
+			return (interrupt and interrupt()) or not monster.Parent or enemy.Health <= 0
 				or (not recovering and myHumanoid.Health / math.max(myHumanoid.MaxHealth, 1) < 0.35)
 		end,
 	})
@@ -6772,7 +6849,7 @@ end
 -- than VICIOUS_ENGAGE_RANGE studs away, walk to a safe spot VICIOUS_STANDOFF studs from it (outside the field if
 -- need be). Never closer: the bee's target can read empty between attacks, and walking in then meant taking hits.
 local VICIOUS_ENGAGE_SECONDS, VICIOUS_ENGAGE_RANGE = 3, 20
-function App:EngageVicious(monster, position, generation, character)
+function App:EngageVicious(monster, position, generation, character, interrupt)
 	local _, _, root = self:Character()
 	if not root then
 		return false
@@ -6793,7 +6870,7 @@ function App:EngageVicious(monster, position, generation, character)
 			position.Z + math.sin(angle) * VICIOUS_STANDOFF)
 		if self:SafePosition(point, nil, hazards) then
 			self:WalkBossPoint(point, generation, 3, character, function()
-				return not monster.Parent or self:ViciousTargetsMe(monster, character) == true
+				return (interrupt and interrupt()) or not monster.Parent or self:ViciousTargetsMe(monster, character) == true
 					or not self:SafePosition(point, nil, self:ViciousSpikes())
 			end)
 			return true
@@ -6860,6 +6937,8 @@ end
 
 function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	local walkStarted = os.clock()
+	local priorityDetails = { gifted = gifted == true, level = level }
+	local priorityInterrupt = self:MakePriorityInterrupt("vic", priorityDetails)
 	if not self:ClaimHive(generation) then
 		self:SetStatus("No hive available")
 		return false
@@ -6878,10 +6957,13 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 		return false
 	end
 	local arrived
+	if priorityInterrupt() then
+		return false
+	end
 	if monster then
-		arrived = self:ApproachViciousField(field, generation, self:Position(monster))
+		arrived = self:ApproachViciousField(field, generation, self:Position(monster), priorityInterrupt)
 	else
-		arrived = self:MoveTo(approach, generation)
+		arrived = self:MoveTo(approach, generation, priorityInterrupt)
 	end
 	-- Touching the thorn can consume it before the final waypoint is reached.
 	if not arrived and not (not monster and thorn and not thorn.Parent) then
@@ -6890,15 +6972,19 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	if not monster then
 		self:SetStatus("Waiting for Vicious Bee to spawn")
 		local deadline = os.clock() + 5
-		while self:IsRunning(generation) do
+		while self:IsRunning(generation) and not priorityInterrupt() do
 			local found, _, foundLevel, foundGifted = self:FindVicious(field, true)
-			monster, level, gifted = found, foundLevel, foundGifted
+				monster, level, gifted = found, foundLevel, foundGifted
+			priorityDetails.gifted, priorityDetails.level = gifted == true, level
 			if monster or os.clock() >= deadline then
 				break
 			end
 			task.wait(0.05)
 		end
 		self.ViciousThornRetry = self.ViciousThornRetry or {}
+		if priorityInterrupt() then
+			return false
+		end
 		if not monster then
 			self.ViciousThornRetry[thorn] = os.clock() + 8
 			return false
@@ -6920,6 +7006,9 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	local recovering, targetedAt, engaging = false, os.clock(), false
 	local seenTarget, knowsTarget = false, false -- was this player ever the bee's target; can the game tell us
 	while self:IsRunning(generation) and monster.Parent and humanoid.Health > 0 and os.clock() - started < 480 do
+		if priorityInterrupt() then
+			break
+		end
 		local _, myHumanoid, root = self:Character()
 		if not root then
 			self:SetStatus("Respawning and returning to the vic")
@@ -6927,7 +7016,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 				break
 			end
 			targetedAt = os.clock()
-			if not self:ApproachViciousField(field, generation, self:Position(monster)) then
+			if not self:ApproachViciousField(field, generation, self:Position(monster), priorityInterrupt) then
 				break
 			end
 			continue
@@ -6954,13 +7043,16 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 				engaging = true
 				self:Log("The Vicious Bee is out of reach; walking up to it so the fight pays Stingers")
 			end
-			if self:EngageVicious(monster, position, generation, character) then
+			if self:EngageVicious(monster, position, generation, character, priorityInterrupt) then
 				continue
 			end
 		elseif targeted then
 			engaging = false
 		end
-		recovering = self:ViciousWalkStep(field, generation, monster, humanoid, myHumanoid, position, recovering)
+		recovering = self:ViciousWalkStep(field, generation, monster, humanoid, myHumanoid, position, recovering, priorityInterrupt)
+	end
+	if priorityInterrupt() then
+		return false
 	end
 	if not self:IsRunning(generation) then
 		return false
@@ -7549,7 +7641,7 @@ function App:SproutType(sprout)
 	return "Unknown"
 end
 
-function App:FindSprout()
+function App:FindSprout(exclude)
 	local sprouts = workspace:FindFirstChild("Sprouts")
 	local rank = Logic.SproutRank
 	local best, bestField, bestType
@@ -7566,6 +7658,7 @@ function App:FindSprout()
 		local field = kind and self:Field(sprout.Position)
 		if
 			kind ~= nil
+			and sprout ~= exclude
 			and not self.Completed[sprout]
 			and self:FieldAllowed(field, self.Config.fieldsoff)
 			and Logic.sproutAllowed(self.Config, kind)
@@ -7575,6 +7668,43 @@ function App:FindSprout()
 		end
 	end
 	return best, bestField, bestType
+end
+
+function App:HigherPriorityThan(kind, details)
+	local currentPriority = Logic.targetPriority(self.Config, kind, details)
+	local localTarget = self:FindTarget(true)
+	if localTarget and Logic.targetPriority(self.Config, localTarget.kind, localTarget) > currentPriority then
+		return "local", localTarget
+	end
+	local backend = self.Backend
+	local event = backend and self.Config.room ~= "" and backend:NextEvent() or nil
+	if event and Logic.targetPriority(self.Config, event.kind, event) > currentPriority then
+		return "report", event
+	end
+	return nil
+end
+
+function App:MakePriorityInterrupt(kind, details)
+	local nextCheck, winner = 0, nil
+	return function()
+		if winner then
+			return true
+		end
+		local now = os.clock()
+		if now < nextCheck then
+			return false
+		end
+		nextCheck = now + 0.4
+		local source, target = self:HigherPriorityThan(kind, details)
+		if target then
+			winner = target
+			local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[target.kind] or target.kind
+			self:SetStatus("Yielding to higher-priority " .. label)
+			self:Log(("Priority switch: %s has priority over %s (%s)"):format(label, kind, source or "target"))
+			return true
+		end
+		return false
+	end
 end
 
 function App:FarmSprout(sprout, field, kind, generation)
@@ -7595,6 +7725,25 @@ function App:FarmSprout(sprout, field, kind, generation)
 	local function popped()
 		return not sprout.Parent
 	end
+	local function shouldInterrupt()
+		if popped() then
+			return true
+		end
+		if active.yieldTo then
+			return true
+		end
+		local now = os.clock()
+		if now < (active.nextPriorityCheck or 0) then
+			return false
+		end
+		active.nextPriorityCheck = now + 0.5
+		local source, higher = self:HigherPriorityThan("spr", { rarity = kind })
+		if higher then
+			active.yieldTo = { source = source, kind = higher.kind, at = now }
+			return true
+		end
+		return false
+	end
 	if sprout.Parent and os.clock() - active.started >= SPROUT_GIVE_UP_SECONDS then
 		self.Completed[sprout] = true
 		self.ActiveSprout = nil
@@ -7603,18 +7752,21 @@ function App:FarmSprout(sprout, field, kind, generation)
 	end
 	local inField = false
 	local started = os.clock()
-	local options = { dig = true, interrupt = popped, noLink = true }
+	local options = { dig = true, interrupt = shouldInterrupt, noLink = true }
 	while
 		self:IsRunning(generation)
 		and sprout.Parent
 		and os.clock() - started < 300
 		and os.clock() - active.started < SPROUT_GIVE_UP_SECONDS
 	do
-		if self:Convert(generation, popped) then
+		if shouldInterrupt() then
+			break
+		end
+		if self:Convert(generation, shouldInterrupt) then
 			inField = false
 			continue
 		end
-		if not self:IsRunning(generation) or popped() then
+		if not self:IsRunning(generation) or shouldInterrupt() then
 			break
 		end
 		if self:PollenFull() then
@@ -7625,13 +7777,13 @@ function App:FarmSprout(sprout, field, kind, generation)
 			continue
 		end
 		if not inField then
-			if not self:GoToField(field, generation, popped) then
+			if not self:GoToField(field, generation, shouldInterrupt) then
 				break
 			end
-			self:PlaceSprinklers(field, generation, popped)
+			self:PlaceSprinklers(field, generation, shouldInterrupt)
 			inField = true
 		end
-		if not popped() and self:IsRunning(generation) then
+		if not shouldInterrupt() and self:IsRunning(generation) then
 			self:SetStatus("Farming " .. kind .. " sprout at " .. field.Name)
 			self:UseOil("Sprout")
 			-- Stays set between steps (cleared for a full bag, conversion and when the sprout is done), so the
@@ -7641,6 +7793,14 @@ function App:FarmSprout(sprout, field, kind, generation)
 		end
 	end
 	self.DiggingSprout = nil
+	if sprout.Parent and active.yieldTo then
+		local yielded = active.yieldTo
+		self.ActiveSprout = nil
+		self.DiggingSprout = nil
+		local label = ({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[yielded.kind] or yielded.kind
+		self:SetStatus("Yielding sprout to higher-priority " .. label)
+		return false
+	end
 	if not self:IsRunning(generation) or sprout.Parent then
 		return false
 	end
@@ -7855,6 +8015,7 @@ function App:PreciseTarget(root, accept)
 end
 
 function App:FightWindy(bee, field, _, generation)
+	local priorityInterrupt = self:MakePriorityInterrupt("wnd", { level = self:MonsterLevel(bee) })
 	local before = table.clone(self:Inventory(true))
 	local lastSeen = os.clock()
 	local fields = { [field] = true }
@@ -7875,11 +8036,13 @@ function App:FightWindy(bee, field, _, generation)
 	-- Atlas walks under the Windy NPC and jumps until its fight starts.
 	if not windyMonster() and bee.Parent then
 		self:SetStatus("Chasing Windy at " .. field.Name)
-		if not self:GoToField(field, generation) then
+		if priorityInterrupt() then return false end
+		if not self:GoToField(field, generation, priorityInterrupt) then
 			return false
 		end
 		local limit = os.clock() + 6
 		while self:IsRunning(generation) and bee.Parent and not windyMonster() and os.clock() < limit do
+			if priorityInterrupt() then return false end
 			local position = self:Position(bee)
 			local _, humanoid, root = self:Character()
 			if not position or not root then
@@ -7887,7 +8050,7 @@ function App:FightWindy(bee, field, _, generation)
 			end
 			local chaseLimit = os.clock() + 0.5
 			self:WalkFieldPoint(Vector3.new(position.X, root.Position.Y, position.Z), generation, nil, nil, {}, 8, function()
-				return os.clock() > chaseLimit or windyMonster() ~= nil
+				return priorityInterrupt() or os.clock() > chaseLimit or windyMonster() ~= nil
 			end)
 			humanoid.Jump = true
 		end
@@ -7902,6 +8065,7 @@ function App:FightWindy(bee, field, _, generation)
 		return false
 	end
 	while self:IsRunning(generation) do
+		if priorityInterrupt() then return false end
 		countDefeatedLevels()
 		local monster = windyMonster()
 		-- Windy climbs a level after each defeat; stop once it passes your maximum.
@@ -7929,17 +8093,20 @@ function App:FightWindy(bee, field, _, generation)
 				loot = true,
 				origin = position - Vector3.new(0, 15, 0),
 				range = 50,
+				interrupt = priorityInterrupt,
 			})
+			if priorityInterrupt() then return false end
 		else
 			if os.clock() - lastSeen >= math.max(5, self.Config.windywait) then
 				break
 			end
 			-- Atlas grabs Cloud Vials while Windy flies to its next field.
 			self:SetStatus("Waiting for Windy's next level")
-			self:AtlasFarmStep(field, generation, { loot = true, priorityIcon = "3030569073" })
+			self:AtlasFarmStep(field, generation, { loot = true, priorityIcon = "3030569073", interrupt = priorityInterrupt })
+			if priorityInterrupt() then return false end
 		end
 	end
-	if not self:IsRunning(generation) then
+	if not self:IsRunning(generation) or priorityInterrupt() then
 		return false
 	end
 	self:RetryWindyLater(bee, WINDY_RETURN_RETRY)
@@ -8005,7 +8172,8 @@ end
 
 function App:BossFieldStep(field, generation, options)
 	local character, ended = options.character, options.ended
-	if (ended and ended()) or not self:BossAlive(character, generation) then
+	local interrupt = options.interrupt
+	if (interrupt and interrupt()) or (ended and ended()) or not self:BossAlive(character, generation) then
 		return false
 	end
 	local _, _, root = self:Character()
@@ -8018,7 +8186,7 @@ function App:BossFieldStep(field, generation, options)
 	local engage, pathClear = options.engagementRange, options.pathClear
 	local function moveUnsafe(target)
 		local current = options.monster and self:Position(options.monster)
-		return (ended and ended()) or (options.hit and options.hit())
+		return (interrupt and interrupt()) or (ended and ended()) or (options.hit and options.hit())
 			or (pathClear and not pathClear(root.Position, target, false))
 			or (current and (flatDistance(root.Position, current) < radius
 			or (engage and (flatDistance(target, current) > engage
@@ -8032,6 +8200,7 @@ function App:BossFieldStep(field, generation, options)
 			local point = self:MondoFightPoint(field, root.Position, center, hazards, radius, pathClear)
 			if point then
 				self:WalkBossPoint(point, generation, 2, character, function()
+					if interrupt and interrupt() then return true end
 					local current = self:Position(options.monster)
 					if ended() or not current then
 						return true
@@ -8053,7 +8222,7 @@ function App:BossFieldStep(field, generation, options)
 		return false
 	end
 	if options.farm and self:EscapeFieldMobs(field, generation, character, hazards, nil, function()
-		return (ended and ended()) or (options.hit and options.hit())
+		return (interrupt and interrupt()) or (ended and ended()) or (options.hit and options.hit())
 			or (pathClear and not pathClear(root.Position, root.Position, false))
 	end) then
 		return false
@@ -8133,6 +8302,7 @@ function App:BossFieldStep(field, generation, options)
 end
 
 function App:FightMondo(monster, field, generation)
+	local priorityInterrupt = self:MakePriorityInterrupt("mon", { level = self:MonsterLevel(monster) })
 	local character = select(1, self:Character())
 	if not character then
 		return false
@@ -8160,15 +8330,17 @@ function App:FightMondo(monster, field, generation)
 		return self:MondoPathClear(monster, from, to, radius, escaping)
 	end
 	if not ended() and (self:Field(root.Position) ~= field or math.abs(root.Position.Y - field.Position.Y) > 12) then
+		if priorityInterrupt() then return false end
 		local entry = self:MondoFightPoint(field, root.Position, center, self:Hazards(nil, monster), radius, pathClear)
 		if (not entry or not self:MoveTo(entry, generation, function()
-			return ended() or hit() or not pathClear(root.Position, entry, false)
+			return priorityInterrupt() or ended() or hit() or not pathClear(root.Position, entry, false)
 		end)) and not ended() then
 			return false
 		end
 	end
 
 	while self:BossAlive(character, generation) and not ended() do
+		if priorityInterrupt() then return false end
 		hit()
 		health = playerHumanoid.Health
 		local ratio = health / math.max(1, playerHumanoid.MaxHealth)
@@ -8189,7 +8361,9 @@ function App:FightMondo(monster, field, generation)
 			radius = radius,
 			engagementRange = engagementRange,
 			farm = true,
+			interrupt = priorityInterrupt,
 		})
+		if priorityInterrupt() then return false end
 	end
 	if not self:BossAlive(character, generation) then
 		return false
@@ -8351,13 +8525,10 @@ function Backend:HandleEnvelope(envelope)
 	end
 end
 
--- Pause room traffic during target fights. Personal bosses keep polling so the next fight can yield to a find.
+-- Keep room traffic alive during target fights so new higher-priority reports are not missed.
 local function pollDue(room)
-	local kind = App.ActiveTask
-	if kind == "vic" or kind == "wnd" or kind == "mon" then
-		room.paused = true
-		return false
-	end
+	-- Keep polling during fights. A higher-priority report can then be queued and taken
+	-- at the next safe task boundary instead of remaining invisible until the fight ends.
 	if room.paused then
 		room.paused, room.nextPoll = nil, 0
 	end
@@ -8542,10 +8713,7 @@ function Backend:NextEvent()
 			matching = matching and Logic.sproutAllowed(App.Config, event.rarity)
 		end
 		if matching then
-			local rank = Logic.ReportKindPriority[event.kind]
-			if event.kind == "vic" and event.gifted then
-				rank += 1
-			end
+			local rank = Logic.targetPriority(App.Config, event.kind, event)
 			if rank > priority then
 				table.clear(candidates)
 				priority, newest = rank, event.last
@@ -8560,8 +8728,18 @@ function Backend:NextEvent()
 	-- let an older report win or lose depending on the iteration order.
 	local best
 	for _, event in ipairs(candidates) do
-		if newest - event.last <= Logic.REPORT_FRESH_GAP and Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds) then
-			best = event
+		if newest - event.last <= Logic.REPORT_FRESH_GAP then
+			local better = not best or event.last > best.last
+			if best and event.last == best.last then
+				if event.kind == best.kind then
+					better = Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds)
+				else
+					better = (Logic.ReportKindPriority[event.kind] or 0) > (Logic.ReportKindPriority[best.kind] or 0)
+				end
+			end
+			if better then
+				best = event
+			end
 		end
 	end
 	return best
@@ -10399,7 +10577,9 @@ function App:AtlasFarmStep(field, generation, options)
 		-- Atlas returns to the field before every step.
 		local _, _, current = self:Character()
 		local zone = self:Field(current.Position)
-		if (zone ~= field or math.abs(current.Position.Y - field.Position.Y) >= 12) and not self:GoToField(field, generation) then
+		if (zone ~= field or math.abs(current.Position.Y - field.Position.Y) >= 12)
+			and not self:GoToField(field, generation, options.interrupt)
+		then
 			return false, false
 		end
 	end
@@ -12211,8 +12391,8 @@ function UI:BuildSidebar()
 		Color = ColorSequence.new(Color3.fromRGB(128, 145, 255), Color3.fromRGB(92, 64, 240)),
 	}, badge)
 	self.Brand = self:Icon(badge, "", { AnchorPoint = Vector2.zero, Size = UDim2.fromScale(1, 1) })
-	self:Label(sidebar, "jebac oneta", { FontFace = font("Bold"), Position = UDim2.fromOffset(47, 11), Size = UDim2.new(1, -52, 0, 16) })
-	self:Label(sidebar, "btw", {
+	self:Label(sidebar, "BubbleHop", { FontFace = font("Bold"), Position = UDim2.fromOffset(47, 11), Size = UDim2.new(1, -52, 0, 16) })
+	self:Label(sidebar, "Forever Free", {
 		TextSize = 13,
 		TextColor3 = T.Faint,
 		Position = UDim2.fromOffset(47, 27),
@@ -12535,7 +12715,9 @@ function UI:BuildLevelPage(key, title, heading, group, levels)
 end
 
 function UI:BuildSproutsPage()
-	local card = self:Card(self:Page("sprouts", "Sprouts"))
+	local page = self:Page("sprouts", "Sprouts")
+	local card = self:Card(page)
+	self:Toggle(card, "Farm sprouts when no higher-priority target is available", "sproutfallback")
 	local rarities = Logic.SproutOptions
 	self:Dropdown(card, "Farm sprouts", Logic.SproutRarities, function(value)
 		return Logic.sproutAllowed(App.Config, value)
@@ -12562,6 +12744,11 @@ function UI:BuildSproutsPage()
 			App:RefreshControls()
 		end },
 	}, 22)
+	local priorities = self:Card(page, "Rarity priorities")
+	self:Text(priorities, "0 uses the general Sprouts priority. Higher values are selected first.", T.Muted)
+	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
+		self:Slider(priorities, rarity, "priorityspr" .. rarity, "", 0, 5, 1, "")
+	end
 end
 
 function UI:BuildBossesPage()
@@ -12606,7 +12793,13 @@ function UI:BuildPlantersPage()
 end
 
 function UI:BuildUtilityPage()
-	local page = self:Page("utility", "Utility")
+	local page = self:Page("utility", "Utility")	
+	local priorities = self:Card(page, "Target priorities")
+	self:Text(priorities, "Higher values are chosen first. A higher-priority local target or alt report can interrupt a lower-priority hunt.")
+	self:Slider(priorities, "Mondo Chick", "prioritymon", "", 1, 5, 1, "")
+	self:Slider(priorities, "Vicious Bee", "priorityvic", "", 1, 5, 1, "")
+	self:Slider(priorities, "Sprouts", "priorityspr", "", 1, 5, 1, "")
+	self:Slider(priorities, "Windy Bee", "prioritywnd", "", 1, 5, 1, "")
 	local loot = self:Card(page, "Loot collection")
 	self:Toggle(loot, "Farm precise targets", "farmprecise")
 	self:Toggle(loot, "Auto Oil", "autooil")
@@ -13084,10 +13277,14 @@ function UI:BindInput()
 	end)
 end
 
-function App:FindTarget()
-	if self.ActiveSprout then
-		local active = self.ActiveSprout
-		return { kind = "spr", object = active.object, field = active.field, rarity = active.kind, level = 0 }
+function App:FindTarget(ignoreActiveSprout)
+	local candidates = {}
+	local active = self.ActiveSprout
+	if active and not ignoreActiveSprout and active.object and active.object.Parent then
+		candidates[#candidates + 1] = {
+			kind = "spr", object = active.object, field = active.field, rarity = active.kind, level = 0,
+			priority = Logic.targetPriority(self.Config, "spr", { rarity = active.kind }),
+		}
 	end
 	for _, mode in ipairs(self:EnabledModes()) do
 		if mode == "mondo" then
@@ -13095,26 +13292,41 @@ function App:FindTarget()
 			local zones = workspace:FindFirstChild("FlowerZones")
 			local field = zones and zones:FindFirstChild("Mountain Top Field")
 			if monster and not self.Completed[monster] and self:FieldAllowed(field) then
-				return { kind = "mon", object = monster, field = field, level = self:MonsterLevel(monster) }
+				candidates[#candidates + 1] = { kind = "mon", object = monster, field = field, level = self:MonsterLevel(monster) }
 			end
 		elseif mode == "vichop" then
 			local monster, field, level, gifted, thorn = self:FindVicious()
 			if monster or thorn then
-				return { kind = "vic", object = monster, field = field, level = level, gifted = gifted, thorn = thorn }
+				candidates[#candidates + 1] = { kind = "vic", object = monster, field = field, level = level, gifted = gifted, thorn = thorn }
 			end
-		elseif mode == "sprouts" then
+		elseif mode == "sprouts" and not (active and active.object) then
 			local sprout, field, rarity = self:FindSprout()
 			if sprout then
-				return { kind = "spr", object = sprout, field = field, level = 0, rarity = rarity }
+				candidates[#candidates + 1] = { kind = "spr", object = sprout, field = field, level = 0, rarity = rarity }
 			end
+		elseif mode == "sprouts" and ignoreActiveSprout then
+			-- During an active sprout, do not switch to a different sprout just because its rarity is higher.
+			-- The active sprout is interrupted only by a higher-priority target type or alt report.
 		elseif mode == "windy" then
 			local bee, field, level = self:FindWindy()
 			if bee then
-				return { kind = "wnd", object = bee, field = field, level = level }
+				candidates[#candidates + 1] = { kind = "wnd", object = bee, field = field, level = level }
 			end
 		end
 	end
-	return nil
+	for _, target in ipairs(candidates) do
+		target.priority = Logic.targetPriority(self.Config, target.kind, target)
+	end
+	table.sort(candidates, function(a, b)
+		if a.priority ~= b.priority then
+			return a.priority > b.priority
+		end
+		if a.kind == "spr" and b.kind == "spr" then
+			return (Logic.SproutRank[a.rarity] or 0) > (Logic.SproutRank[b.rarity] or 0)
+		end
+		return (Logic.ReportKindPriority[a.kind] or 0) > (Logic.ReportKindPriority[b.kind] or 0)
+	end)
+	return candidates[1]
 end
 
 function App:EnabledModes()
@@ -13404,6 +13616,14 @@ function App:ArriveRun(generation)
 		self.RepeatArrival = false
 		self:BounceRepeat(generation)
 	end
+	-- Claim an available hive as soon as the map and character are ready. Previously an idle
+	-- Main could sit in WaitOrHopAlone's 15 s searcher grace period without claiming its slot.
+	if self:IsRunning(generation) and not self.Hopping and not self:OwnHive() then
+		self:SetStatus("Claiming hive on arrival")
+		if not self:ClaimHive(generation) and self:IsRunning(generation) then
+			self:Log("No hive was claimed on arrival; the scheduler will retry when a target needs one")
+		end
+	end
 	return true
 end
 
@@ -13446,7 +13666,10 @@ function App:SchedulerState(ran)
 		pcall(self.PruneObjectMaps, self)
 	end
 	local target = not self.Hopping and self:FindTarget() or nil
-	local event = not target and self.Config.room ~= "" and Backend:NextEvent() or nil
+	local event = not self.Hopping and self.Config.room ~= "" and Backend:NextEvent() or nil
+	local targetPriority = target and Logic.targetPriority(self.Config, target.kind, target) or 0
+	local activeSproutPriority = self.ActiveSprout and Logic.targetPriority(self.Config, "spr", { rarity = self.ActiveSprout.kind }) or 0
+	local eventPriority = event and Logic.targetPriority(self.Config, event.kind, event) or 0
 	if event and not self.ReportWaitingSince then
 		self.ReportWaitingSince = os.clock()
 	elseif not event and not target then
@@ -13463,9 +13686,10 @@ function App:SchedulerState(ran)
 	local loot = self.BlessingOwnChallenge or looting
 	return {
 		hopping = self.Hopping, loot = loot ~= nil and loot ~= false, sprout = self.ActiveSprout ~= nil,
-		target = target and target.kind, ownHive = target ~= nil and self:OwnHive(),
+		target = target and target.kind, targetPriority = targetPriority, activeSproutPriority = activeSproutPriority,
+		ownHive = target ~= nil and self:OwnHive(),
 		looking = self.Take ~= nil and os.clock() - self.Take.arrived < TAKE_LOOK_SECONDS,
-		event = event and event.kind, routineDue = now - last >= ROUTINE_INTERVAL,
+		event = event and event.kind, eventPriority = eventPriority, routineDue = now - last >= ROUTINE_INTERVAL,
 		choresRan = ran.chores, bossesRan = ran.bosses, targetInfo = target, eventInfo = event,
 	}
 end
