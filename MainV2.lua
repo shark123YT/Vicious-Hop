@@ -1,3 +1,35 @@
+if getgenv and getgenv().__VIC_ALT_HOPPER_LOADED then
+    return
+end
+if getgenv then
+    getgenv().__VIC_ALT_HOPPER_LOADED = true
+end
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+
+local Player = Players.LocalPlayer
+while not Player do
+    task.wait(0.2)
+    Player = Players.LocalPlayer
+end
+
+local CONFIG = {
+    Key = "bh_588365383_25d694b5723a498a9a214681",
+    RelayBaseUrl = "https://ntfy.sh",
+    PlaceId = game.PlaceId,
+    MaxReportAge = 180,
+    OrbitRadius = 18
+}
+
+local SCRIPT_SOURCE = [[
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -21,7 +53,6 @@ local state = {
     hopAttempts = 0
 }
 
--- 1. DERIVE TOPIC FROM KEY
 local function getTopic(key)
     local h1, h2 = 5381, 52711
     for i = 1, #key do
@@ -33,8 +64,6 @@ local function getTopic(key)
 end
 
 local TOPIC = getTopic(CONFIG.Key)
-
--- 2. GUI & LIVE OUTPUT
 local guiRefs = {}
 
 local function logMsg(msg, isWarn)
@@ -48,7 +77,6 @@ local function logMsg(msg, isWarn)
     if guiRefs.LogBox then
         local prev = guiRefs.LogBox.Text
         local combined = prev == "" and line or (prev .. "\n" .. line)
-        -- Keep last ~14 lines so the GUI stays readable
         local lines = {}
         for l in string.gmatch(combined, "[^\n]+") do
             table.insert(lines, l)
@@ -201,11 +229,12 @@ end
 createGui()
 logMsg("Initialized topic: " .. TOPIC)
 
--- 3. CHARACTER & GROUND MOVEMENT
 local function getCharacter()
     local char = Player.Character or Player.CharacterAdded:Wait()
     return char, char:WaitForChild("Humanoid"), char:WaitForChild("HumanoidRootPart")
 end
+
+getCharacter()
 
 local function moveGroundTo(pos)
     if not state.enabled then return end
@@ -214,7 +243,6 @@ local function moveGroundTo(pos)
     hum.MoveToFinished:Wait(1.5)
 end
 
--- 4. FIND VICIOUS BEE (SPAWNED OR STINGER)
 local function findViciousTarget()
     local monsters = Workspace:FindFirstChild("Monsters")
     if monsters then
@@ -237,7 +265,6 @@ local function findViciousTarget()
     return nil, false
 end
 
--- 5. GROUND COMBAT LOOP
 local function fightVicious()
     logMsg("Vicious Bee detected in current server. Starting ground fight.")
     while state.enabled do
@@ -279,7 +306,6 @@ local function fightVicious()
     end
 end
 
--- 6. POLL ALT REPORTS & HOP
 local function parseServerReport(rawLine)
     local ok, data = pcall(function()
         return HttpService:JSONDecode(rawLine)
@@ -332,6 +358,36 @@ local function pollRelayForServer()
     return latestJobId
 end
 
+local function queueNextServerRun()
+    local queueFn = queue_on_teleport
+        or queueonteleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or (krnl and krnl.queue_on_teleport)
+
+    if not queueFn then
+        logMsg("Warning: queue_on_teleport not found; put script in autoexec if it stops on hop.", true)
+        return
+    end
+
+    local wrapped = [[
+        if getgenv then
+            getgenv().__VIC_ALT_HOPPER_LOADED = false
+        end
+        if not game:IsLoaded() then
+            game.Loaded:Wait()
+        end
+        task.wait(1.5)
+    ]] .. SCRIPT_SOURCE
+
+    local qOk, qErr = pcall(function()
+        queueFn(wrapped)
+    end)
+    if not qOk then
+        logMsg("Queue failed: " .. tostring(qErr), true)
+    end
+end
+
 task.spawn(function()
     while true do
         if state.enabled then
@@ -347,6 +403,7 @@ task.spawn(function()
                     setStatus("Teleporting to " .. string.sub(targetJobId, 1, 8) .. "...")
                     logMsg("Found alt server JobId: " .. targetJobId .. " -> Teleporting")
 
+                    queueNextServerRun()
                     local tpOk, tpErr = pcall(function()
                         TeleportService:TeleportToPlaceInstance(CONFIG.PlaceId, targetJobId, Player)
                     end)
@@ -360,3 +417,11 @@ task.spawn(function()
         task.wait(15)
     end
 end)
+]]
+
+local loader, loadErr = loadstring(SCRIPT_SOURCE)
+if loader then
+    loader()
+else
+    warn("[VicAltHopper] Failed to compile script:", tostring(loadErr))
+end
