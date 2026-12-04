@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.46-star-finish-reward-settle"
+getgenv()._bhMainRelease = "2.15.47-red-cannon-approach"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1698,7 +1698,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.46-star-finish-reward-settle",
+	Version = "2.15.47-red-cannon-approach",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5477,6 +5477,9 @@ function App:ToyReady(name)
 end
 
 -- Walks onto a toy's platform and activates it through the game's own toy module.
+-- The Red Cannon needs a real obstacle-aware approach: direct Humanoid:Move toward its centre
+-- could push against nearby geometry, then the old 0.3 s stall detector rejected the cannon
+-- shortcut. That made the route planner backtrack and appear to oscillate beside the cannon.
 function App:UseToy(name, alive, frame)
 	local toys = workspace:FindFirstChild("Toys")
 	local toy = toys and toys:FindFirstChild(name)
@@ -5486,22 +5489,141 @@ function App:UseToy(name, alive, frame)
 	if not platform or not module or not root then
 		return false
 	end
-	local target, started, previous, stalled = platform.Position, os.clock(), root.Position, 0
-	while (root.Position - target).Magnitude > 8 do
-		if not alive() or os.clock() - started > 6 then
+
+	local function inActivationRange()
+		return root.Parent ~= nil and (root.Position - platform.Position).Magnitude <= 8
+	end
+
+	if name == "Red Cannon" and not inActivationRange() then
+		-- Aim for several reachable points on the outside of the platform rather than walking
+		-- straight into its centre. Each point is still within the cannon's 8-stud activation range.
+		local pathService = Services.PathfindingService
+		local approachRadius = math.clamp(math.min(platform.Size.X, platform.Size.Z) * 0.5 + 1, 3, 5.5)
+		local yOffset = math.max(2.5, humanoid.HipHeight + platform.Size.Y * 0.5 + 0.5)
+		local candidates = {}
+		for _, angle in ipairs({ 0, math.pi / 2, math.pi, math.pi * 1.5 }) do
+			local point = platform.Position + Vector3.new(math.cos(angle) * approachRadius, yOffset, math.sin(angle) * approachRadius)
+			candidates[#candidates + 1] = { point = point, distance = (root.Position - point).Magnitude }
+		end
+		table.sort(candidates, function(a, b)
+			return a.distance < b.distance
+		end)
+
+		local started = os.clock()
+		local approached = false
+		for candidateIndex, candidate in ipairs(candidates) do
+			if candidateIndex > 4 or not alive() or os.clock() - started > 28 then
+				break
+			end
+			local path = pathService:CreatePath({
+				AgentRadius = 2,
+				AgentHeight = 5,
+				AgentCanJump = true,
+				AgentCanClimb = true,
+				WaypointSpacing = 4,
+			})
+			local computed = pcall(function()
+				path:ComputeAsync(root.Position, candidate.point)
+			end)
+			if computed and path.Status == Enum.PathStatus.Success then
+				local waypoints = path:GetWaypoints()
+				local blockedAt, currentIndex = nil, 1
+				local blockedConnection = path.Blocked:Connect(function(waypointIndex)
+					-- Ignore obstacles behind the player; only a block ahead invalidates this attempt.
+					if waypointIndex >= currentIndex then
+						blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
+					end
+				end)
+				local routeOK = true
+				for waypointIndex, waypoint in ipairs(waypoints) do
+					currentIndex = waypointIndex
+					if not alive() or (blockedAt and blockedAt >= waypointIndex) then
+						routeOK = false
+						break
+					end
+					local waypointRadius = waypointIndex == #waypoints and 3.5 or 3
+					local distance = (root.Position - waypoint.Position).Magnitude
+					if distance > waypointRadius then
+						if waypoint.Action == Enum.PathWaypointAction.Jump and humanoid.FloorMaterial ~= Enum.Material.Air then
+							humanoid.Jump = true
+							frame:Wait()
+							humanoid.Jump = false
+						end
+						humanoid:MoveTo(waypoint.Position)
+						local speed = math.max(8, humanoid.WalkSpeed)
+						local waypointStarted = os.clock()
+						local deadline = waypointStarted + math.clamp(distance / speed * 2.5 + 7, 9, 20)
+						local refreshAt = waypointStarted + 6.5
+						local bestDistance, lastProgressAt = distance, waypointStarted
+						while alive()
+							and (root.Position - waypoint.Position).Magnitude > waypointRadius
+							and os.clock() < deadline
+							and not (blockedAt and blockedAt >= waypointIndex)
+						do
+							local now = os.clock()
+							if now >= refreshAt then
+								humanoid:MoveTo(waypoint.Position)
+								refreshAt = now + 6.5
+							end
+							local currentDistance = (root.Position - waypoint.Position).Magnitude
+							if currentDistance < bestDistance - 0.2 then
+								bestDistance, lastProgressAt = currentDistance, now
+							elseif now - lastProgressAt >= 5 then
+								routeOK = false
+								break
+							end
+							frame:Wait()
+						end
+						if not routeOK or not alive()
+							or (blockedAt and blockedAt >= waypointIndex)
+							or (root.Position - waypoint.Position).Magnitude > waypointRadius + 1.5
+						then
+							routeOK = false
+							break
+						end
+					end
+				end
+				blockedConnection:Disconnect()
+				if routeOK and alive() and inActivationRange() then
+					approached = true
+					break
+				end
+			end
+			if not approached and alive() then
+				humanoid:MoveTo(root.Position)
+				humanoid:Move(Vector3.zero, false)
+			end
+		end
+		if not approached and not inActivationRange() then
+			humanoid:MoveTo(root.Position)
+			humanoid:Move(Vector3.zero, false)
 			return false
 		end
-		humanoid:Move(Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z).Unit, false)
-		local elapsed = frame:Wait()
-		if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
-			stalled += tonumber(elapsed) or 1 / 60
-			if stalled > 0.3 then
+	elseif not inActivationRange() then
+		-- Keep the existing lightweight approach for the other toys; the Red Cannon alone
+		-- uses the full path because it is the one involved in the Mountain Top route oscillation.
+		local target, started, previous, stalled = platform.Position, os.clock(), root.Position, 0
+		while not inActivationRange() do
+			if not alive() or os.clock() - started > 6 then
 				return false
 			end
-		else
-			previous, stalled = root.Position, 0
+			local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
+			if offset.Magnitude > 0.1 then
+				humanoid:Move(offset.Unit, false)
+			end
+			local elapsed = frame:Wait()
+			if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
+				stalled += tonumber(elapsed) or 1 / 60
+				if stalled > 0.3 then
+					return false
+				end
+			else
+				previous, stalled = root.Position, 0
+			end
 		end
 	end
+
+	humanoid:MoveTo(root.Position)
 	humanoid:Move(Vector3.zero, false)
 	local ok, _, color = pcall(module.ButtonText, Player, toy)
 	if not ok or color == "Red" or not pcall(module.ButtonEffect, Player, toy) then
@@ -5534,8 +5656,15 @@ function App:AtlasToyStep(move, step, point)
 			return false
 		end
 		self.ToyBlocked = self.ToyBlocked or {}
-		self.ToyBlocked[toy] = os.clock() + 60
+		-- A missed Red Cannon approach is often temporary (another avatar crossing the
+		-- platform or a path recomputation). Do not suppress this important route for a full
+		-- minute; other toy failures retain their longer cooldown.
+		local retryDelay = toy == "Red Cannon" and 12 or 60
+		self.ToyBlocked[toy] = os.clock() + retryDelay
 		self.Stats.s.toyFails = (tonumber(self.Stats.s.toyFails) or 0) + 1
+		if toy == "Red Cannon" then
+			self:Log(("Red Cannon platform approach failed; will retry after %ds"):format(retryDelay))
+		end
 		humanoid:Move(Vector3.zero, false)
 		return nil
 	end
