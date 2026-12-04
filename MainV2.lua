@@ -16,7 +16,6 @@ local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7
 getgenv().HiveBotState = getgenv().HiveBotState or {
 	Generation = 0,
 	Running = true,
-	QueuedForTeleport = false,
 }
 
 local State = getgenv().HiveBotState
@@ -26,6 +25,7 @@ State.Running = true
 local App = {
 	Generation = State.Generation,
 	StatusText = "Initializing...",
+	LastCursor = "2m",
 	Config = {
 		ClaimRetries = 3,
 		ClaimRetryDelay = 0.35,
@@ -175,7 +175,7 @@ end
 
 function App:JoinServer(placeId, jobId)
 	local targetPlaceId = placeId or self.Config.DefaultPlaceId or game.PlaceId
-	self:SetStatus("Preparing server join...")
+	self:SetStatus("Teleporting to job: " .. tostring(jobId))
 
 	pcall(function()
 		if jobId and jobId ~= "" then
@@ -333,7 +333,8 @@ function App:ClaimHive(gen)
 			return true
 		end
 
-		for _, platContainer in ipairs(platformsFolder:GetChildren()) do
+		local platforms = platformsFolder:GetChildren()
+		for _, platContainer in ipairs(platforms) do
 			if not self:IsRunning(gen) then
 				return false
 			end
@@ -345,7 +346,7 @@ function App:ClaimHive(gen)
 			local goalPos = self:GetSlotTargetPosition(platContainer)
 
 			if owner and owner:IsA("ObjectValue") and owner.Value == nil and goalPos and hiveId then
-				self:SetStatus("Walking to hive #" .. tostring(hiveId.Value) .. "...")
+				self:SetStatus("Walking to hive slot...")
 				self:WalkToPosition(goalPos, gen)
 
 				for _ = 1, 3 do
@@ -355,7 +356,7 @@ function App:ClaimHive(gen)
 					self:FireClaimRemote(hiveId.Value)
 					task.wait(self.Config.ClaimRetryDelay)
 					if self:OwnHive() then
-						self:SetStatus("Claimed hive #" .. tostring(hiveId.Value))
+						self:SetStatus("Claimed hive slot")
 						return true
 					end
 				end
@@ -401,7 +402,6 @@ function App:AttackViciousBee(vicious)
 	end
 end
 
--- Function to topic-hash the room key for Relay communication matching the alt searcher
 function App:GetTopic(room)
 	if #room <= 48 and room:match("^[%w_%-]+$") then
 		return "nh_" .. room
@@ -420,9 +420,11 @@ function App:PollAltFindings()
 	if not req then return nil end
 	
 	local topic = self:GetTopic(getgenv().room_key)
+	local url = RELAY .. "/" .. topic .. "/json?poll=1&since=" .. HttpService:UrlEncode(self.LastCursor)
+	
 	local success, res = pcall(function()
 		return req({
-			Url = RELAY .. "/" .. topic .. "/json?poll=1&since=0m",
+			Url = url,
 			Method = "GET",
 			Headers = { ["X-BubbleHop-Client"] = CLIENT_KEY }
 		})
@@ -431,11 +433,15 @@ function App:PollAltFindings()
 	if success and res and res.StatusCode == 200 then
 		for line in res.Body:gmatch("[^\r\n]+") do
 			local ok, envelope = pcall(HttpService.JSONDecode, HttpService, line)
-			if ok and type(envelope) == "table" and type(envelope.message) == "string" then
-				local decoded, message = pcall(HttpService.JSONDecode, HttpService, envelope.message)
-				if decoded and type(message) == "table" then
-					if message.t == "vic" and message.job and message.job ~= game.JobId then
-						return message.job -- Returns target server job ID with a Vicious Bee
+			if ok and type(envelope) == "table" and type(envelope.id) == "string" then
+				self.LastCursor = envelope.id -- update cursor so we don't re-read old findings
+				if type(envelope.message) == "string" then
+					local decoded, message = pcall(HttpService.JSONDecode, HttpService, envelope.message)
+					if decoded and type(message) == "table" then
+						-- Captures both direct alt pushes and general findings with a valid job id
+						if message.job and message.job ~= game.JobId then
+							return message.job
+						end
 					end
 				end
 			end
@@ -457,24 +463,22 @@ function App:MainLoop()
 	self:ClaimHive(gen)
 
 	while self:IsRunning(gen) do
-		-- Check if there is an active Vicious Bee in the current server
 		local vicious = self:GetViciousBee()
 		if vicious then
 			self:SetStatus("Vicious Bee found! Engaging...")
 			self:AttackViciousBee(vicious)
 		else
-			-- Poll alt findings via the relay key for discovered Vicious Bees in other servers
-			self:SetStatus("Scanning alt data for Vicious Bees...")
+			self:SetStatus("Checking alt signals from relay...")
 			local targetJob = self:PollAltFindings()
 			if targetJob then
-				self:SetStatus("Found server with Vicious Bee! Teleporting...")
+				self:SetStatus("Target server found! Joining...")
 				self:JoinServer(game.PlaceId, targetJob)
 				task.wait(10)
 			end
 		end
 
 		if not self:OwnHive() then
-			self:SetStatus("No hive owned; pathfinding to slot...")
+			self:SetStatus("Claiming hive slot...")
 			self:ClaimHive(gen)
 		end
 		
