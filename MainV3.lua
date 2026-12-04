@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.38-individual-target-stars"
+getgenv()._bhMainRelease = "2.15.41-hive-direct-walk"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1686,7 +1686,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.40-priority-board-hive-path",
+	Version = "2.15.41-hive-direct-walk",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6231,6 +6231,107 @@ function App:OwnHive()
 	return nil
 end
 
+-- Straight-line hive approach for the open spawn-to-hive aisle. PathfindingService can
+-- produce short waypoint chains on the hive pad's navigation seam; each tiny segment makes
+-- the avatar stop/restart. Use one normal Humanoid:MoveTo target first, refresh it before the
+-- engine's MoveTo timeout, and fall back to native pathfinding only if direct walking stalls.
+function App:WalkToHiveApproach(position, generation, arrivalRadius)
+	if typeof(position) ~= "Vector3" or not self:IsRunning(generation) then
+		return false
+	end
+	local character, humanoid, root = self:WaitCharacter(generation)
+	if not character or not humanoid or not root then
+		self.LastPathFailure = "character is not available for hive approach"
+		return false
+	end
+
+	self:CancelMovement()
+	local serial = self.MovementSerial
+	local radius = tonumber(arrivalRadius) or 2.25
+	local function alive()
+		return self:IsRunning(generation)
+			and self.MovementSerial == serial
+			and character == Player.Character
+			and root.Parent ~= nil
+			and humanoid.Parent ~= nil
+			and humanoid.Health > 0
+	end
+	local function distance()
+		local offset = root.Position - position
+		return Vector3.new(offset.X, 0, offset.Z).Magnitude
+	end
+
+	local initialDistance = distance()
+	if initialDistance <= radius then
+		return true
+	end
+
+	local started = os.clock()
+	local walkSpeed = math.max(8, tonumber(humanoid.WalkSpeed) or 16)
+	local deadline = started + math.clamp(initialDistance / walkSpeed * 1.8 + 4, 7, 18)
+	local nextRefresh = started + 5.5
+	local bestDistance, lastProgressAt = initialDistance, started
+	local refreshedAfterStall = false
+	local directArrived = false
+
+	humanoid:MoveTo(position)
+	while alive() and os.clock() < deadline do
+		local now = os.clock()
+		local currentDistance = distance()
+		if currentDistance <= radius then
+			directArrived = true
+			break
+		end
+
+		-- A single long MoveTo is smoother than stopping at every 6-stud path waypoint.
+		-- Refresh at 5.5 s so the engine's internal MoveTo timeout cannot cancel it.
+		if now >= nextRefresh then
+			humanoid:MoveTo(position)
+			nextRefresh = now + 5.5
+		end
+
+		if currentDistance < bestDistance - 0.35 then
+			bestDistance, lastProgressAt = currentDistance, now
+		elseif now - lastProgressAt >= 3.5 then
+			if not refreshedAfterStall then
+				humanoid:MoveTo(position)
+				refreshedAfterStall = true
+				lastProgressAt = now
+			else
+				self.LastPathFailure = "direct hive walk stalled before reaching the pad"
+				break
+			end
+		end
+		task.wait(0.1)
+	end
+
+	if alive() and distance() <= radius + 0.5 then
+		directArrived = true
+	end
+	if directArrived then
+		if self.MovementSerial == serial then
+			humanoid:MoveTo(root.Position)
+			humanoid:Move(Vector3.zero, false)
+		end
+		self.LastPathFailure = nil
+		return true
+	end
+
+	if self.MovementSerial == serial then
+		self:CancelMovement()
+	end
+	if not self:IsRunning(generation) then
+		return false
+	end
+
+	-- Only invoke the waypoint pathfinder after the direct aisle walk actually stalls.
+	local ok = self:PathfindTo(position, generation, radius, nil, 1)
+	if not ok and not self.LastPathFailure then
+		self.LastPathFailure = "direct walk and native pathfinding both failed"
+	end
+	return ok
+end
+
 function App:ClaimHive(generation)
 	if self:OwnHive() then
 		return true
@@ -6362,8 +6463,9 @@ function App:ClaimHive(generation)
 		-- Try the player's side first, then the two sides and the far side. A single target
 		-- can be blocked by a hive model, decoration or an awkward navmesh edge.
 		local directions = { towardPlayer, side, -side, -towardPlayer }
-		local approachRadius = math.min(math.max(platform.Size.X, platform.Size.Z) * 0.5, 5.5)
-		approachRadius = math.max(4.5, approachRadius)
+		-- Aim inside the outer edge of the pad, with enough margin that the final
+		-- MoveTo tolerance cannot leave the player just outside the server's 9-stud claim range.
+		local approachRadius = math.clamp(math.max(platform.Size.X, platform.Size.Z) * 0.3, 3.5, 5.0)
 
 		for directionIndex, direction in ipairs(directions) do
 			if not self:IsRunning(generation) or candidate.owner.Value ~= nil then
@@ -6377,23 +6479,31 @@ function App:ClaimHive(generation)
 				return true
 			end
 
-			-- Keep the target on the avatar's current floor plane. Platform.Position is the
-			-- part's centre, not necessarily a valid pathfinding waypoint height.
-			local approach = Vector3.new(
-				platform.Position.X + direction.X * approachRadius,
-				currentRoot.Position.Y,
-				platform.Position.Z + direction.Z * approachRadius
-			)
+			-- Raycast the actual floor/pad surface at this approach point. Keeping the old
+			-- root Y could leave the target below or above a slightly raised hive pad, which
+			-- makes the pathfinder stop on the grass just short of the claim radius.
+			local approachX = platform.Position.X + direction.X * approachRadius
+			local approachZ = platform.Position.Z + direction.Z * approachRadius
+			local rayParams = RaycastParams.new()
+			rayParams.FilterType = Enum.RaycastFilterType.Exclude
+			rayParams.FilterDescendantsInstances = { Player.Character }
+			rayParams.IgnoreWater = true
+			local rayOrigin = Vector3.new(approachX, math.max(currentRoot.Position.Y, platform.Position.Y) + 24, approachZ)
+			local ground = workspace:Raycast(rayOrigin, Vector3.new(0, -80, 0), rayParams)
+			local _, approachHumanoid, approachRoot = self:Character()
+			local approachY = currentRoot.Position.Y
+			if ground and approachHumanoid and approachRoot then
+				approachY = ground.Position.Y + approachHumanoid.HipHeight + approachRoot.Size.Y * 0.5
+			end
+			local approach = Vector3.new(approachX, approachY, approachZ)
 			self:SetStatus(("Walking to nearest hive (%d studs, route %d/4)"):format(
 				math.floor((currentRoot.Position - approach).Magnitude), directionIndex
 			))
 			self.LastPathFailure = nil
 
-			-- Hive pads are short ground approaches. Use the native path directly instead of
-			-- sending this short trip through the long-distance map graph/cannon router; if this
-			-- side is blocked, the loop recalculates from the avatar's new position and tries
-			-- the next side. PathfindTo refreshes MoveTo while each waypoint is being traversed.
-			local reached = self:PathfindTo(approach, generation, 3.5, nil, 1)
+			-- The spawn-to-hive aisle is open and flat on normal maps. Use one continuous
+			-- Humanoid:MoveTo first; pathfinding is only the fallback when the direct walk stalls.
+			local reached = self:WalkToHiveApproach(approach, generation, 1.75)
 			local _, _, arrivedRoot = self:Character()
 			if arrivedRoot and horizontalDistance(arrivedRoot, platform) <= 9 then
 				if claimIfClose(candidate) then
