@@ -1,6 +1,3 @@
-getgenv().room_key = "PASTE_MAIN_ROOM_KEY"
-getgenv().webhook = ""
-
 getgenv()._bhSearcherRelease = "1.27"
 if game.PlaceId ~= 1537690962 then
 	return
