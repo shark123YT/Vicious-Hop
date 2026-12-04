@@ -1124,7 +1124,7 @@ local Defaults = {
 	uid = "",
 	donthop = false,
 	nobackend = false,
-	movement = "Tween",
+	movement = "Walk",
 	tween = 6,
 	walkspeedon = true,
 	walkspeed = 50,
@@ -1208,8 +1208,8 @@ local Defaults = {
 	vicmax = 12,
 	giftedonly = false,
 	viciousmethod = "Walk",
-	windymethod = "Tween",
-	crabmethod = "Tween",
+	windymethod = "Walk",
+	crabmethod = "Walk",
 	farmprecise = true,
 	autooil = false,
 	oiltasks = { ["Mondo Chick"] = true, ["Windy Bee"] = true, ["Vicious Bee"] = true, ["Coconut Crab"] = true },
@@ -4667,10 +4667,10 @@ function Logic.accountPreset(name, currentPlanters)
 		hopvic = true, hopsprouts = true, hopwindy = true,
 		donthop = searchers, autoresume = true, preferlow = true,
 		maxplayers = searchers and 6 or 5, seenmins = 30,
-		movement = "Tween", tween = 6,
+		movement = "Walk", tween = 6,
 		vicmin = 1, vicmax = 12, giftedonly = false,
 		windymin = 1, windymax = searchers and 15 or 10, windywait = 30,
-		viciousmethod = "Walk", windymethod = "Tween", crabmethod = "Tween",
+		viciousmethod = "Walk", windymethod = "Walk", crabmethod = "Walk",
 		farmprecise = true, fastrare = true, autooil = true, resetconvert = false,
 		mondo = true, killkb = true, killtb = true, killcrab = true, babylove = true,
 		farmbasic = true, farmrare = true, farmmoon = true, farmepic = true, farmlegendary = true,
@@ -5158,7 +5158,7 @@ function App:CancelMovement()
 	end
 end
 
-function App:AtlasRoute(from, target, rejected, walkingOnly)
+function App:AtlasRoute(from, target, rejected)
 	if not self.AtlasGraph then
 		self.AtlasGraph = Logic.atlasShortcuts(Logic.atlasGraph(ATLAS_MAP), ATLAS_SHORTCUTS)
 		if self.DecorationsDestroyed then
@@ -5211,9 +5211,6 @@ function App:AtlasRoute(from, target, rejected, walkingOnly)
 			rejected = rejected,
 			bees = self:BeeCount(),
 			shortcutCost = function(name)
-				if walkingOnly then
-					return nil -- Hive returns use ordinary walking only: no portals, cannons, or toy shortcuts.
-				end
 				local seconds = Logic.atlasShortcutSeconds(name)
 				return seconds and self:ToyReady(Logic.AtlasToys[name] or "Red Cannon") and seconds * speed or nil
 			end,
@@ -5558,7 +5555,7 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 	return true
 end
 
-function App:AtlasWalk(target, generation, serial, interrupt, walkingOnly)
+function App:AtlasWalk(target, generation, serial, interrupt)
 	local rejected = {}
 	local deadline = os.clock() + 120
 	for _ = 1, 4 do
@@ -5566,7 +5563,7 @@ function App:AtlasWalk(target, generation, serial, interrupt, walkingOnly)
 		if not root or not self:IsRunning(generation) or self.MovementSerial ~= serial then
 			return false
 		end
-		local route = self:AtlasRoute(root.Position, target, rejected, walkingOnly)
+		local route = self:AtlasRoute(root.Position, target, rejected)
 		if not route then
 			return false
 		end
@@ -5580,7 +5577,7 @@ function App:AtlasWalk(target, generation, serial, interrupt, walkingOnly)
 end
 
 -- Vicious combat needs flight even when ordinary farming movement is set to Walk.
-function App:MoveTo(position, generation, fly, speed, interrupt, walkingOnly)
+function App:MoveTo(position, generation, fly, speed, interrupt)
 	if not self:IsRunning(generation) or (interrupt and interrupt()) then
 		return false
 	end
@@ -5594,109 +5591,51 @@ function App:MoveTo(position, generation, fly, speed, interrupt, walkingOnly)
 	if distance < 2 then
 		return true
 	end
-	local walkMode = not fly and (walkingOnly == true or self.Config.movement == "Walk")
-	local offset = position - root.Position
-	if walkMode and (Vector3.new(offset.X, 0, offset.Z).Magnitude >= 32 or math.abs(offset.Y) >= 7) then
-		if self:AtlasWalk(position, generation, serial, interrupt, walkingOnly) then
-			local left = root.Position - position
-			local arrived = Vector3.new(left.X, 0, left.Z).Magnitude <= 6 and math.abs(left.Y) < 10
-			if arrived or not self:IsRunning(generation) or self.MovementSerial ~= serial then
-				return arrived
-			end
-		end
-		if not self:IsRunning(generation) or self.MovementSerial ~= serial or (interrupt and interrupt()) then
-			return false
-		end
-		-- Walking failed: do not silently switch to AlignPosition/tween movement.
-		-- Leave the character on foot and let the caller retry or report the blocked route.
-		self.Stats.s.routeBlocked = (tonumber(self.Stats.s.routeBlocked) or 0) + 1
-		self:Log("Walking route blocked; no tween fallback")
-		self:CancelMovement()
-		return false
-	elseif walkMode then
-		humanoid:MoveTo(position)
-		local deadline = os.clock() + math.min(15, distance / math.max(16, humanoid.WalkSpeed) + 3)
-		local reissue = os.clock() + 2
-		while
-			self:IsRunning(generation)
-			and self.MovementSerial == serial
-			and root.Parent
-			and humanoid.Health > 0
-			and (root.Position - position).Magnitude > 4
-			and os.clock() < deadline
-			and (not interrupt or not interrupt())
-		do
-			-- Roblox cancels Humanoid:MoveTo after eight seconds.
-			if os.clock() >= reissue then
-				reissue = os.clock() + 2
-				humanoid:MoveTo(position)
-			end
-			task.wait(0.1)
-		end
-		local arrived = self:IsRunning(generation)
+	-- Plain pathfinding only: no tweening, flying, teleporting or resetting.
+	local PathfindingService = game:GetService("PathfindingService")
+	local function alive()
+		return self:IsRunning(generation)
 			and self.MovementSerial == serial
 			and root.Parent ~= nil
 			and humanoid.Health > 0
-			and (root.Position - position).Magnitude <= 6
-			and (not interrupt or not interrupt())
-		if self.MovementSerial == serial then
-			self:CancelMovement()
-		end
-		return arrived
+			and not (interrupt and interrupt())
 	end
-	local overrideSpeed = speed
-	speed = speed or self.Config.tween * 10
-	self.Moving, self.FlightHumanoid = true, humanoid
-	for part in pairs(self:CharacterParts(character)) do
-		if part.Parent then
-			if self.Collision[part] == nil then
-				self.Collision[part] = part.CanCollide
+	local deadline = os.clock() + math.max(30, distance / math.max(16, humanoid.WalkSpeed) * 3 + 15)
+	while alive() and (root.Position - position).Magnitude > 5 and os.clock() < deadline do
+		local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+		local ok = pcall(path.ComputeAsync, path, root.Position, position)
+		if ok and path.Status == Enum.PathStatus.Success then
+			for _, waypoint in ipairs(path:GetWaypoints()) do
+				if not alive() or os.clock() >= deadline then
+					break
+				end
+				if waypoint.Action == Enum.PathWaypointAction.Jump then
+					humanoid.Jump = true
+				end
+				humanoid:MoveTo(waypoint.Position)
+				local waypointDeadline = os.clock() + 3
+				while alive() and os.clock() < waypointDeadline do
+					local left = root.Position - waypoint.Position
+					if Vector3.new(left.X, 0, left.Z).Magnitude < 4 then
+						break
+					end
+					task.wait(0.05)
+				end
+				if (root.Position - position).Magnitude <= 5 then
+					break
+				end
+				-- Did not reach the waypoint in time: compute a fresh path from here.
+				local left = root.Position - waypoint.Position
+				if Vector3.new(left.X, 0, left.Z).Magnitude >= 4 then
+					break
+				end
 			end
-			part.CanCollide = false
+		else
+			humanoid:MoveTo(position)
+			task.wait(1)
 		end
 	end
-	root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-	humanoid:ChangeState(Enum.HumanoidStateType.Physics)
-	local attachment = Instance.new("Attachment")
-	attachment.Name = "BubbleHopMovement"
-	attachment.Parent = root
-	local align = Instance.new("AlignPosition")
-	align.Mode = Enum.PositionAlignmentMode.OneAttachment
-	align.Attachment0, align.Position = attachment, position
-	align.MaxForce, align.MaxVelocity, align.Responsiveness = math.huge, speed, 20
-	align.Parent = root
-	local orientation = Instance.new("AlignOrientation")
-	orientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
-	orientation.Attachment0, orientation.CFrame = attachment, root.CFrame.Rotation
-	orientation.MaxTorque, orientation.Responsiveness, orientation.RigidityEnabled = math.huge, 20, true
-	orientation.Parent = root
-	self.MovementObjects = { align, orientation, attachment }
-	self.Moving = true
-	local maximum = os.clock() + 30
-	local deadline = math.min(maximum, os.clock() + distance / speed + 3)
-	while
-		self:IsRunning(generation)
-		and self.MovementSerial == serial
-		and root.Parent
-		and humanoid.Health > 0
-		and (root.Position - position).Magnitude > 2
-		and os.clock() < deadline
-		and (not interrupt or not interrupt())
-	do
-		local velocity = overrideSpeed or self.Config.tween * 10
-		if align.MaxVelocity ~= velocity then
-			align.MaxVelocity = velocity
-			deadline = math.min(maximum, os.clock() + (root.Position - position).Magnitude / velocity + 3)
-		end
-		root.AssemblyAngularVelocity = Vector3.zero
-		task.wait(0.05)
-	end
-	local arrived = self:IsRunning(generation)
-		and self.MovementSerial == serial
-		and root.Parent ~= nil
-		and humanoid.Health > 0
-		and (root.Position - position).Magnitude <= 5
-		and (not interrupt or not interrupt())
+	local arrived = alive() and (root.Position - position).Magnitude <= 6
 	if self.MovementSerial == serial then
 		self:CancelMovement()
 	end
@@ -5853,7 +5792,7 @@ function App:ClaimHive(generation)
 			local platform = hive:FindFirstChild("Platform")
 			local id = reference and reference.Value and reference.Value:FindFirstChild("HiveID")
 			if owner and not owner.Value and platform and id then
-				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, false, nil, nil, true) then
+				if self:MoveTo(platform.Position + Vector3.new(0, 5, 0), generation, true) then
 					for _ = 1, 3 do
 						if not self:IsRunning(generation) then
 							return false
@@ -6797,30 +6736,37 @@ function App:StartHiveConversion(hiveRef, hive, phase, platform, pollen, cancell
 end
 
 function App:ReachHive(position, generation, interrupt)
-	-- Returning to the hive is always ordinary path-found walking, regardless of the
-	-- general movement setting. Do not reset/respawn, tween, fly, or use toy shortcuts.
-	local interactionRadius = 9
-	local _, _, root = self:Character()
+	local interactionRadius = 9 -- Atlas accepts any position within nine studs of the hive spawn.
+	local character, humanoid, root = self:Character()
 	if not root then
 		return false
 	end
-	if root.Position.Y >= position.Y - 2 and (root.Position - position).Magnitude <= interactionRadius then
-		return self:IsRunning(generation) and not (interrupt and interrupt())
+	if (root.Position - position).Magnitude > 24 then
+		self:MoveTo(position, generation, false, nil, interrupt)
+		if not self:BossAlive(character, generation) then
+			return false
+		end
 	end
-
-	self:CancelMovement()
-	local serial = self.MovementSerial
-	local target = position + Vector3.new(0, 0, 6)
-	if not self:AtlasWalk(target, generation, serial, interrupt, true) then
+	local function canWalk()
+		return self:BossAlive(character, generation) and not (interrupt and interrupt())
+	end
+	if not canWalk() or (root.Position - position).Magnitude > 24 then
 		return false
 	end
-
-	local _, _, arrivedRoot = self:Character()
-	return self:IsRunning(generation)
-		and not (interrupt and interrupt())
-		and arrivedRoot ~= nil
-		and arrivedRoot.Position.Y >= position.Y - 2
-		and (arrivedRoot.Position - position).Magnitude <= interactionRadius
+	if (root.Position - position).Magnitude <= interactionRadius then
+		return true
+	end
+	self:CancelMovement()
+	local serial, deadline = self.MovementSerial, os.clock() + 5
+	humanoid:MoveTo(position)
+	while canWalk() and self.MovementSerial == serial and (root.Position - position).Magnitude > interactionRadius and os.clock() < deadline do
+		task.wait(0.1)
+	end
+	local arrived = canWalk() and self.MovementSerial == serial and (root.Position - position).Magnitude <= interactionRadius
+	if self.MovementSerial == serial then
+		self:CancelMovement()
+	end
+	return arrived
 end
 
 -- Reset when converting: farther than RESET_MIN_DISTANCE from the hive, the character is reset, since it
@@ -6828,6 +6774,9 @@ end
 -- normal hive approach finishes the trip. Returns true when a reset happened and the character is back.
 local RESET_MIN_DISTANCE = 150
 function App:ResetToHive(hivePosition, generation)
+	if true then
+		return false -- disabled: always walk back to the hive
+	end
 	local character, humanoid, root = self:Character()
 	if not root or (root.Position - hivePosition).Magnitude < RESET_MIN_DISTANCE then
 		return false
@@ -9765,9 +9714,6 @@ end
 -- Harvests every ready planter and collects its loot. Returns nil to carry on with planting, or the value
 -- ManagePlanters should return.
 function App:HarvestPlanters(owned, generation, interrupt)
-	if not self.Config.planters then
-		return nil
-	end
 	local function yield()
 		return interrupt ~= nil and interrupt()
 	end
@@ -9782,7 +9728,7 @@ function App:HarvestPlanters(owned, generation, interrupt)
 		local growth = Logic.number(planter.GrowthPercent, 0, 0, 1)
 		local name = self:PlanterName(planter)
 		if
-			(growth >= 1 or self.Config.planters)
+			self.Config.planters
 			and Logic.harvestReady(growth, name, self:PlanterSmoking(planter), self.Config.pl, PlanterHours[name])
 		then
 			local field = self:Field(planter.Pos, true)
@@ -9938,13 +9884,11 @@ function App:PlantPlanters(generation, interrupt)
 end
 
 function App:ManagePlanters(generation, interrupt)
-	-- The master toggle controls harvesting as well as planting. Check it before
-	-- pending-loot handling so OFF never starts or resumes planter collection.
-	if not self.Config.planters then
-		return self:IsRunning(generation)
-	end
 	if not self:FinishPlanterLoot(generation) then
 		return false
+	end
+	if not self.Config.planters then
+		return self:IsRunning(generation)
 	end
 	if os.clock() < (self.NextPlanterCheck or 0) or self:BackoffLeft("planters") > 0 then
 		return self:IsRunning(generation)
