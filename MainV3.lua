@@ -237,13 +237,13 @@ function Logic.nectarBefore(left, right, options)
 		return leftLow
 	end
 	if leftLow and left.priority ~= right.priority then
-		return left.priority < right.priority
+		return left.priority > right.priority
 	end
 	if left.hours ~= right.hours then
 		return left.hours < right.hours
 	end
 	if left.priority ~= right.priority then
-		return left.priority < right.priority
+		return left.priority > right.priority
 	end
 	return left.name < right.name
 end
@@ -710,10 +710,10 @@ Logic.REPORT_TTL = 90
 Logic.REPORT_FRESH_GAP = 30
 
 Logic.ReportKindPriority = {
-	mon = 5,
-	vic = 4,
-	spr = 3,
-	wnd = 2,
+	mon = 10,
+	vic = 8,
+	spr = 6,
+	wnd = 4,
 }
 
 -- Per-target star overrides. A checked star promotes only the matching target above
@@ -748,7 +748,8 @@ end
 function Logic.vicLevelPriority(config, level)
 	level = math.clamp(math.floor(tonumber(level) or 1), 1, 12)
 	local key = "priorityvic" .. tostring(level)
-	return Logic.number(config and config[key], level, 1, 12)
+	local default = math.floor((level - 1) * 10 / 11 + 0.5)
+	return Logic.number(config and config[key], default, 0, 10)
 end
 
 -- Configurable target priority. Base rank chooses the target type; Vicious level rank
@@ -756,27 +757,20 @@ end
 function Logic.targetPriority(config, kind, details)
 	local defaults = Logic.ReportKindPriority
 	local key = ({ mon = "prioritymon", vic = "priorityvic", spr = "priorityspr", wnd = "prioritywnd" })[kind]
-	local base = key and Logic.number(config and config[key], defaults[kind] or 1, 1, 5) or 0
+	local base = key and Logic.number(config and config[key], defaults[kind] or 0, 0, 10) or 0
 	if kind == "spr" and details and type(details.rarity) == "string" then
 		local rarityKey = "priorityspr" .. details.rarity
 		local override = config and tonumber(config[rarityKey])
-		if override and override >= 1 and override <= 5 then
-			base = override
+		-- Zero means inherit the general Sprouts value; 1..10 are directly comparable
+		-- with Vicious, Windy and Mondo numeric priorities.
+		if override and override > 0 then
+			base = math.clamp(override, 0, 10)
 		end
 	end
 	if Logic.isStarPriorityTarget(config, kind, details) then
 		return 1000000
 	end
-	local score = base * 100
-	if kind == "vic" and details then
-		score += Logic.vicLevelPriority(config, details.level or details.lvl) * 0.1
-		if details.gifted == true then
-			score += 0.01
-		end
-	elseif kind == "spr" and details then
-		score += (Logic.SproutRank[details.rarity] or 0) * 0.01
-	end
-	return score
+	return base
 end
 
 -- R6: Vicious kill chances by level band and gifted state, from this account's own taken reports. A band counts
@@ -816,6 +810,10 @@ function Logic.eventBefore(a, b, odds, config)
 	end
 	local left, right
 	if a.kind == "spr" then
+		left, right = Logic.targetPriority(config, "spr", a), Logic.targetPriority(config, "spr", b)
+		if left ~= right then
+			return left > right
+		end
 		left, right = Logic.SproutRank[a.rarity] or 0, Logic.SproutRank[b.rarity] or 0
 		if left == right and a.players and b.players and a.players ~= b.players then
 			return a.players < b.players
@@ -1233,11 +1231,12 @@ local Defaults = {
 	hopwindy = false,
 	-- Sprouts are a fallback while Vicious is the selected hunt, unless explicitly disabled.
 	sproutfallback = true,
-	-- Larger values win. Defaults preserve the old Mondo > Vicious > Sprout > Windy order.
-	prioritymon = 5,
-	priorityvic = 4,
-	priorityspr = 3,
-	prioritywnd = 2,
+	-- All hunt priorities use one shared 0..10 scale (Mondo > Vicious > Sprout > Windy by default).
+	priorityScale = 2,
+	prioritymon = 10,
+	priorityvic = 8,
+	priorityspr = 6,
+	prioritywnd = 4,
 	starpriority = false, -- legacy setting; per-target star buttons replace the old global switch
 	prioritysprBasic = 0,
 	prioritysprRare = 0,
@@ -1248,18 +1247,18 @@ local Defaults = {
 	prioritysprSupreme = 0,
 	prioritysprFestive = 0,
 	prioritysprUnknown = 0,
-	priorityvic1 = 1,
-	priorityvic2 = 2,
-	priorityvic3 = 3,
-	priorityvic4 = 4,
-	priorityvic5 = 5,
-	priorityvic6 = 6,
-	priorityvic7 = 7,
-	priorityvic8 = 8,
-	priorityvic9 = 9,
-	priorityvic10 = 10,
-	priorityvic11 = 11,
-	priorityvic12 = 12,
+	priorityvic1 = 0,
+	priorityvic2 = 1,
+	priorityvic3 = 2,
+	priorityvic4 = 3,
+	priorityvic5 = 4,
+	priorityvic6 = 5,
+	priorityvic7 = 5,
+	priorityvic8 = 6,
+	priorityvic9 = 7,
+	priorityvic10 = 8,
+	priorityvic11 = 9,
+	priorityvic12 = 10,
 	sproutpriority = {},
 	hook = "",
 	uid = "",
@@ -1286,11 +1285,11 @@ local Defaults = {
 		satisfying = false,
 		refreshing = false,
 		invigorating = false,
-		comfortingp = 1,
-		motivatingp = 2,
-		satisfyingp = 3,
+		comfortingp = 10,
+		motivatingp = 8,
+		satisfyingp = 6,
 		refreshingp = 4,
-		invigoratingp = 5,
+		invigoratingp = 2,
 		comfortingmin = 16,
 		motivatingmin = 16,
 		satisfyingmin = 16,
@@ -1408,31 +1407,31 @@ local PerformanceOptions = {
 
 local Ranges = {
 	blessingminutes = { 1, 59 },
-	prioritymon = { 1, 5 },
-	priorityvic = { 1, 5 },
-	priorityspr = { 1, 5 },
-	prioritywnd = { 1, 5 },
-	prioritysprBasic = { 0, 5 },
-	prioritysprRare = { 0, 5 },
-	prioritysprMoon = { 0, 5 },
-	prioritysprGummy = { 0, 5 },
-	prioritysprEpic = { 0, 5 },
-	prioritysprLegendary = { 0, 5 },
-	prioritysprSupreme = { 0, 5 },
-	prioritysprFestive = { 0, 5 },
-	prioritysprUnknown = { 0, 5 },
-	priorityvic1 = { 1, 12 },
-	priorityvic2 = { 1, 12 },
-	priorityvic3 = { 1, 12 },
-	priorityvic4 = { 1, 12 },
-	priorityvic5 = { 1, 12 },
-	priorityvic6 = { 1, 12 },
-	priorityvic7 = { 1, 12 },
-	priorityvic8 = { 1, 12 },
-	priorityvic9 = { 1, 12 },
-	priorityvic10 = { 1, 12 },
-	priorityvic11 = { 1, 12 },
-	priorityvic12 = { 1, 12 },
+	prioritymon = { 0, 10 },
+	priorityvic = { 0, 10 },
+	priorityspr = { 0, 10 },
+	prioritywnd = { 0, 10 },
+	prioritysprBasic = { 0, 10 },
+	prioritysprRare = { 0, 10 },
+	prioritysprMoon = { 0, 10 },
+	prioritysprGummy = { 0, 10 },
+	prioritysprEpic = { 0, 10 },
+	prioritysprLegendary = { 0, 10 },
+	prioritysprSupreme = { 0, 10 },
+	prioritysprFestive = { 0, 10 },
+	prioritysprUnknown = { 0, 10 },
+	priorityvic1 = { 0, 10 },
+	priorityvic2 = { 0, 10 },
+	priorityvic3 = { 0, 10 },
+	priorityvic4 = { 0, 10 },
+	priorityvic5 = { 0, 10 },
+	priorityvic6 = { 0, 10 },
+	priorityvic7 = { 0, 10 },
+	priorityvic8 = { 0, 10 },
+	priorityvic9 = { 0, 10 },
+	priorityvic10 = { 0, 10 },
+	priorityvic11 = { 0, 10 },
+	priorityvic12 = { 0, 10 },
 	walkspeed = { 30, 140 },
 	walkmult = { 1, 2.5 },
 	clickrate = { 0.05, 2 },
@@ -1458,6 +1457,39 @@ local PlanterPresets = {
 	White = { "satisfying", "motivating", "refreshing", "comforting", "invigorating" },
 }
 
+-- Converts settings saved by builds before the shared 0..10 priority scale.
+-- Zero remains "inherit general Sprouts priority" for rarity overrides.
+function Logic.migratePriorityScale(config)
+	if type(config) ~= "table" or tonumber(config.priorityScale) == 2 then
+		return config
+	end
+	for _, key in ipairs({ "prioritymon", "priorityvic", "priorityspr", "prioritywnd" }) do
+		local value = tonumber(config[key])
+		if value then config[key] = math.clamp(math.floor(value * 2 + 0.5), 0, 10) end
+	end
+	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
+		local key = "priorityspr" .. rarity
+		local value = tonumber(config[key])
+		if value and value > 0 then config[key] = math.clamp(math.floor(value * 2 + 0.5), 1, 10) end
+	end
+	for level = 1, 12 do
+		local key = "priorityvic" .. tostring(level)
+		local value = tonumber(config[key])
+		if value then
+			config[key] = math.clamp(math.floor((value - 1) * 10 / 11 + 0.5), 0, 10)
+		end
+	end
+	for _, nectar in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
+		local key = nectar .. "p"
+		local value = tonumber(type(config.pl) == "table" and config.pl[key])
+		if value then
+			config.pl[key] = math.clamp(math.floor((6 - value) * 2 + 0.5), 0, 10)
+		end
+	end
+	config.priorityScale = 2
+	return config
+end
+
 function Logic.planterPreset(options, preset)
 	if preset ~= "Custom" and not PlanterPresets[preset] then
 		return false
@@ -1472,7 +1504,7 @@ function Logic.planterPreset(options, preset)
 		if not anyOn then
 			options[nectar] = true
 		end
-		options[nectar .. "p"] = priority
+		options[nectar .. "p"] = 12 - priority * 2 -- 10, 8, 6, 4, 2; higher is first
 		options[nectar .. "min"] = priority <= 3 and 18 or priority == 4 and 15 or 10
 	end
 	options.preset = preset
@@ -1562,6 +1594,7 @@ function Logic.configPatch(input, base)
 		return nil, "Config must be a JSON object"
 	end
 	input = table.clone(input)
+	Logic.migratePriorityScale(input)
 	Logic.migrateConfig(input, input)
 	local function apply(values, schema, current, path)
 		local result, known = table.clone(current), 0
@@ -1653,7 +1686,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.39-priority-queue-hive-refresh",
+	Version = "2.15.40-priority-board-hive-path",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4459,6 +4492,7 @@ function App:Load()
 		cfg = {},
 	}, saved)
 	self:EnsureSession()
+	Logic.migratePriorityScale(self.Stats.cfg)
 	self.Stats.tgifted = math.max(Logic.number(self.Stats.tgifted, 0, 0), Logic.number(self.Stats.s.gifted, 0, 0))
 	self.Config = Logic.merge(Defaults, self.Stats.cfg)
 	if not self.Stats.backendVersion then
@@ -5896,7 +5930,7 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 			AgentHeight = 5,
 			AgentCanJump = true,
 			AgentCanClimb = true,
-			WaypointSpacing = 5,
+			WaypointSpacing = 6,
 		})
 		local computed, computeError = pcall(function()
 			path:ComputeAsync(root.Position, position)
@@ -5909,13 +5943,18 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 
 		if computed and path.Status == Enum.PathStatus.Success then
 			local waypoints = path:GetWaypoints()
-			local blockedAt = nil
+			local blockedAt, currentWaypointIndex = nil, 1
 			local blockedConnection = path.Blocked:Connect(function(waypointIndex)
-				blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
+				-- Path.Blocked can fire for a waypoint already behind the player. Ignore those;
+				-- only a blocked waypoint at/ahead of our current position invalidates this route.
+				if waypointIndex >= currentWaypointIndex then
+					blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
+				end
 			end)
 			local complete = true
 
 			for index, waypoint in ipairs(waypoints) do
+				currentWaypointIndex = index
 				if not alive() then
 					complete = false
 					break
@@ -5935,18 +5974,18 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 				local travelSpeed = math.max(4, humanoid.WalkSpeed)
 				local startedAt = os.clock()
 				local deadline = startedAt + math.clamp(distance / travelSpeed * 2.5 + 10, 12, 30)
-				local nextMoveRefresh = startedAt + 5.5
+				local nextMoveRefresh = startedAt + 6.5
 				local lastProgressAt, bestDistance = startedAt, distance
 				local stalled = false
 				while alive()
 					and (root.Position - waypoint.Position).Magnitude > waypointRadius
 					and os.clock() < deadline
-					and not (blockedAt and blockedAt <= index)
+					and not (blockedAt and blockedAt >= index)
 				do
 					local now = os.clock()
 					if now >= nextMoveRefresh then
 						humanoid:MoveTo(waypoint.Position)
-						nextMoveRefresh = now + 5.5
+						nextMoveRefresh = now + 6.5
 					end
 					local currentDistance = (root.Position - waypoint.Position).Magnitude
 					if currentDistance < bestDistance - 0.2 then
@@ -5961,13 +6000,13 @@ function App:PathfindTo(position, generation, radius, interrupt, maxAttempts)
 
 				if not alive()
 					or stalled
-					or (blockedAt and blockedAt <= index)
+					or (blockedAt and blockedAt >= index)
 					or (root.Position - waypoint.Position).Magnitude > waypointRadius + 2
 				then
 					if stalled then
 						self.LastPathFailure = ("no movement progress at waypoint %d/%d"):format(index, #waypoints)
-					elseif blockedAt and blockedAt <= index then
-						self.LastPathFailure = ("path blocked at waypoint %d"):format(index)
+					elseif blockedAt and blockedAt >= index then
+						self.LastPathFailure = ("path blocked ahead at waypoint %d (current %d)"):format(blockedAt, index)
 					elseif alive() then
 						self.LastPathFailure = ("waypoint %d was not reached"):format(index)
 					else
@@ -6414,23 +6453,28 @@ end
 
 function App:FindVicious(expectedField, unfiltered)
 	local monsters = workspace:FindFirstChild("Monsters")
-	local best, bestField, bestLevel, bestGifted, bestPriority
+	local best, bestField, bestLevel, bestGifted, bestPriority, bestLevelPriority
 	for _, monster in ipairs(monsters and monsters:GetChildren() or {}) do
 		if monster.Name:find("Vicious Bee", 1, true) and not self.Completed[monster] then
 			local humanoid = monster:FindFirstChildOfClass("Humanoid")
 			local gifted, level = monster.Name:find("Gifted", 1, true) ~= nil, self:MonsterLevel(monster)
 			local field = self:Field(self:Position(monster), true)
-			local priority = Logic.targetPriority(self.Config, "vic", { level = level, gifted = gifted })
+			local details = { level = level, gifted = gifted }
+			local priority = Logic.targetPriority(self.Config, "vic", details)
+			local levelPriority = Logic.vicLevelPriority(self.Config, level)
 			if
 				humanoid
 				and humanoid.Health > 0
 				and self:FieldAllowed(field)
 				and (not expectedField or field == expectedField)
 				and (unfiltered or Logic.vicAllowed(self.Config, level, gifted)
-					or Logic.isStarPriorityTarget(self.Config, "vic", { level = level, gifted = gifted }))
-				and (not best or priority > bestPriority or (priority == bestPriority and level > bestLevel))
+					or Logic.isStarPriorityTarget(self.Config, "vic", details))
+				and (not best or priority > bestPriority
+					or (priority == bestPriority and levelPriority > bestLevelPriority)
+					or (priority == bestPriority and levelPriority == bestLevelPriority and level > bestLevel))
 			then
-				best, bestField, bestLevel, bestGifted, bestPriority = monster, field, level, gifted, priority
+				best, bestField, bestLevel, bestGifted = monster, field, level, gifted
+				bestPriority, bestLevelPriority = priority, levelPriority
 			end
 		end
 	end
@@ -7772,7 +7816,7 @@ end
 function App:FindSprout(exclude)
 	local sprouts = workspace:FindFirstChild("Sprouts")
 	local rank = Logic.SproutRank
-	local best, bestField, bestType
+	local best, bestField, bestType, bestPriority
 	for _, sprout in ipairs(sprouts and sprouts:GetChildren() or {}) do
 		local kind = self:SproutType(sprout)
 		if kind == "Unknown" then
@@ -7791,9 +7835,12 @@ function App:FindSprout(exclude)
 			and self:FieldAllowed(field, self.Config.fieldsoff)
 			and (Logic.sproutAllowed(self.Config, kind)
 				or Logic.isStarPriorityTarget(self.Config, "spr", { rarity = kind }))
-			and (not best or rank[kind] > rank[bestType])
 		then
-			best, bestField, bestType = sprout, field, kind
+			local priority = Logic.targetPriority(self.Config, "spr", { rarity = kind })
+			if not best or priority > bestPriority
+				or (priority == bestPriority and (rank[kind] or 0) > (rank[bestType] or 0)) then
+				best, bestField, bestType, bestPriority = sprout, field, kind, priority
+			end
 		end
 	end
 	return best, bestField, bestType
@@ -8875,7 +8922,7 @@ function Backend:NextEvent()
 				if event.kind == best.kind then
 					better = Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds, App.Config)
 				else
-					better = (Logic.ReportKindPriority[event.kind] or 0) > (Logic.ReportKindPriority[best.kind] or 0)
+					better = tostring(event.kind) < tostring(best.kind)
 				end
 			end
 			if better then
@@ -9865,7 +9912,7 @@ function App:NormalizePlanters(options)
 		options.preset = "Custom"
 	end
 	for nectar in pairs(NectarFields) do
-		options[nectar .. "p"] = Logic.number(options[nectar .. "p"], Defaults.pl[nectar .. "p"], 1, 5)
+		options[nectar .. "p"] = Logic.number(options[nectar .. "p"], Defaults.pl[nectar .. "p"], 0, 10)
 		options[nectar .. "min"] = Logic.number(options[nectar .. "min"], 16, 1, 24)
 	end
 	for name, selected in pairs(options.allowed) do
@@ -11707,6 +11754,7 @@ local UI = {
 		mondo = "rbxassetid://10709818626", -- crown
 		planters = "rbxassetid://10747830374", -- flower
 		utility = "rbxassetid://10747383470", -- wrench
+		priorities = "rbxassetid://10734983496", -- sliders
 		settings = "rbxassetid://10734950309", -- settings
 		close = "rbxassetid://10747384394", -- x
 		minimize = "rbxassetid://10734896206", -- minus
@@ -12918,6 +12966,7 @@ end
 function UI:BuildSproutsPage()
 	local page = self:Page("sprouts", "Sprouts")
 	local card = self:Card(page)
+	self:Text(card, "Set Sprout and rarity priorities in the dedicated Priorities tab.", T.Muted)
 	self:Toggle(card, "Farm sprouts when no higher-priority target is available", "sproutfallback")
 	local rarities = Logic.SproutOptions
 	self:Dropdown(card, "Farm sprouts", Logic.SproutRarities, function(value)
@@ -12945,11 +12994,6 @@ function UI:BuildSproutsPage()
 			App:RefreshControls()
 		end },
 	}, 22)
-	local priorities = self:Card(page, "Rarity priorities")
-	self:Text(priorities, "0 uses the general Sprouts priority. Higher values are selected first. Tap the star beside a rarity to make only that rarity override all numeric priorities.", T.Muted)
-	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
-		self:PrioritySlider(priorities, rarity, "priorityspr" .. rarity, "starSprout" .. rarity, 0, 5, 1, "")
-	end
 end
 
 function UI:BuildBossesPage()
@@ -12963,6 +13007,7 @@ end
 
 function UI:BuildPlantersPage()
 	local card = self:Card(self:Page("planters", "Planters"))
+	self:Text(card, "Nectar placement priorities are organized in the Priorities tab.", T.Muted)
 	self:Toggle(card, "Auto planters", "planters")
 	self:Dropdown(card, "Preset", PlanterChoices.preset, function()
 		return App.Config.pl.preset
@@ -12988,26 +13033,41 @@ function UI:BuildPlantersPage()
 	self:Toggle(card, "Don't harvest smoking", "ignoresmoking", "pl")
 	for _, kind in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
 		self:Toggle(card, "Farm " .. kind:sub(1, 1):upper() .. kind:sub(2) .. " nectar", kind, "pl")
-		self:Slider(card, "Priority", kind .. "p", "pl", 1, 5, 1, "")
 		self:Slider(card, "Minimum", kind .. "min", "pl", 1, 24, 1, "h")
 	end
 end
 
-function UI:BuildUtilityPage()
-	local page = self:Page("utility", "Utility")	
-	local priorities = self:Card(page, "Target priorities")
-	self:Text(priorities, "Higher values are chosen first. A higher-priority local target or alt report can interrupt a lower-priority hunt.")
-	self:PrioritySlider(priorities, "Mondo Chick", "prioritymon", "starMondo", 1, 5, 1, "")
-	self:PrioritySlider(priorities, "Vicious Bee (all levels)", "priorityvic", "starViciousAny", 1, 5, 1, "")
-	self:PrioritySlider(priorities, "Sprouts (all rarities)", "priorityspr", "starSproutAny", 1, 5, 1, "")
-	self:PrioritySlider(priorities, "Windy Bee", "prioritywnd", "starWindy", 1, 5, 1, "")
-	self:Text(priorities, "Tap a star beside any target to make it an absolute-priority override. You can star an entire target type, a specific Vicious level, an individual sprout rarity, or Gifted Vicious only. Starred targets beat all numeric priorities and bypass their normal level/rarity filters; the target mode and field permissions must still be enabled.")
-	self:StarToggle(priorities, "Gifted Vicious Bee", "starGiftedVicious")
-	local vicLevels = self:Card(page, "Vicious level priorities")
-	self:Text(vicLevels, "Higher values are selected first. Tap the star beside an individual level to make that level override all numeric priorities. Unstarred lower levels remain eligible when higher-priority reports are unavailable.")
+function UI:BuildPrioritiesPage()
+	local page = self:Page("priorities", "Priorities", "CONTROL")
+	local targets = self:Card(page, "Target priorities")
+	self:Text(targets, "Every hunt uses the same 0–10 scale: a Sprout priority of 5 equals a Vicious Bee priority of 5. Higher values win. Numeric reports queue until the current target finishes; starred targets can interrupt immediately.", T.Muted)
+	self:PrioritySlider(targets, "Mondo Chick", "prioritymon", "starMondo", 0, 10, 1, "")
+	self:PrioritySlider(targets, "Vicious Bee (all levels)", "priorityvic", "starViciousAny", 0, 10, 1, "")
+	self:PrioritySlider(targets, "Sprouts (all rarities)", "priorityspr", "starSproutAny", 0, 10, 1, "")
+	self:PrioritySlider(targets, "Windy Bee", "prioritywnd", "starWindy", 0, 10, 1, "")
+	self:StarToggle(targets, "Gifted Vicious Bee", "starGiftedVicious")
+
+	local vicious = self:Card(page, "Vicious level priorities")
+	self:Text(vicious, "These 0–10 values rank Vicious levels within the Vicious category. A higher value is hunted first; lower levels remain eligible when higher-ranked reports are unavailable. Stars override every numeric target priority.", T.Muted)
 	for level = 12, 1, -1 do
-		self:PrioritySlider(vicLevels, ("Vicious level %d"):format(level), "priorityvic" .. tostring(level), "starVicious" .. tostring(level), 1, 12, 1, "")
+		self:PrioritySlider(vicious, ("Vicious level %d"):format(level), "priorityvic" .. tostring(level), "starVicious" .. tostring(level), 0, 10, 1, "")
 	end
+
+	local sprouts = self:Card(page, "Sprout rarity priorities")
+	self:Text(sprouts, "Use 0 to inherit the general Sprouts priority. Values 1–10 directly override it and are comparable with the other target types. Star a rarity to make it an immediate override.", T.Muted)
+	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
+		self:PrioritySlider(sprouts, rarity, "priorityspr" .. rarity, "starSprout" .. rarity, 0, 10, 1, "")
+	end
+
+	local nectar = self:Card(page, "Planter nectar order")
+	self:Text(nectar, "Separate from hunt priorities: higher values choose that nectar's planter first when deciding what to plant. Presets set these automatically; changing a slider switches the preset to Custom.", T.Muted)
+	for _, kind in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
+		self:Slider(nectar, kind:sub(1, 1):upper() .. kind:sub(2), kind .. "p", "pl", 0, 10, 1, "")
+	end
+end
+
+function UI:BuildUtilityPage()
+	local page = self:Page("utility", "Utility")
 	local loot = self:Card(page, "Loot collection")
 	self:Toggle(loot, "Farm precise targets", "farmprecise")
 	self:Toggle(loot, "Auto Oil", "autooil")
@@ -13388,6 +13448,7 @@ function UI:Build()
 	self.Window.Position = UDim2.fromOffset(preferences.xo or 190, preferences.yo or 100)
 	App.UIStage = "pages"
 	self:BuildMainPage()
+	self:BuildPrioritiesPage()
 	self:BuildLevelPage("vicious", "Vicious", "Vicious Bee", "FARMING", "vic")
 	self:BuildSproutsPage()
 	self:BuildLevelPage("windy", "Windy", "Windy Bee", nil, "windy")
@@ -13532,7 +13593,7 @@ function App:FindTarget(ignoreActiveSprout)
 		if a.kind == "spr" and b.kind == "spr" then
 			return (Logic.SproutRank[a.rarity] or 0) > (Logic.SproutRank[b.rarity] or 0)
 		end
-		return (Logic.ReportKindPriority[a.kind] or 0) > (Logic.ReportKindPriority[b.kind] or 0)
+		return tostring(a.kind) < tostring(b.kind)
 	end)
 	return candidates[1]
 end
