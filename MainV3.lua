@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.34-vic-stats-reset",
+	Version = "2.15.34",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
