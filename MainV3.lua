@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.30-hive-claim-fix"
+getgenv()._bhMainRelease = "2.15.31-pepper-jump-safe"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1485,7 +1485,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.30-hive-claim-fix",
+	Version = "2.15.31-pepper-jump-safe",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5354,6 +5354,13 @@ end
 function App:AtlasWalkStep(move, route, index, point, mark)
 	local humanoid, root, frame, alive, flat = moveContext(move)
 	local land, pause = move.land, move.pause
+
+	-- Atlas J/K links are jumps between two known graph nodes. The previous version fired
+	-- Jump immediately while the avatar was still carrying movement momentum from the prior
+	-- waypoint. On tight platforms (notably the last approach into Pepper Patch), that made
+	-- the avatar cut the corner and leave the platform before the jump direction had settled.
+	-- Stop, settle, align to the graph edge, then perform one deliberate jump while holding
+	-- that same edge direction. No position/CFrame changes or physics forces are used.
 	if mark == "J" or mark == "K" then
 		if mark == "K" and humanoid.WalkSpeed > 55 and not pause(0.1) then
 			return false
@@ -5361,10 +5368,90 @@ function App:AtlasWalkStep(move, route, index, point, mark)
 		if not land() then
 			return false
 		end
-		if flat(point).Magnitude > 4 or math.abs(root.Position.Y - point.Y) > 2 then
-			humanoid.Jump = true
+
+		humanoid:Move(Vector3.zero, false)
+		if not pause(0.12) or not land() then
+			return false
 		end
+		local groundDeadline = os.clock() + 0.75
+		while alive() and humanoid.FloorMaterial == Enum.Material.Air and os.clock() < groundDeadline do
+			frame:Wait()
+		end
+		if not alive() then
+			return false
+		elseif humanoid.FloorMaterial == Enum.Material.Air then
+			-- Do not initiate the jump while already stepping/falling off the launch platform.
+			return nil
+		end
+
+		local direction
+		local previousStep = route[index - 1]
+		if previousStep and previousStep.point then
+			local edge = Vector3.new(
+				point.X - previousStep.point.X,
+				0,
+				point.Z - previousStep.point.Z
+			)
+			if edge.Magnitude > 0.5 then
+				direction = edge.Unit
+			end
+		end
+		if not direction then
+			local offset = flat(point)
+			if offset.Magnitude < 0.1 then
+				return true
+			end
+			direction = offset.Unit
+		end
+
+		-- Give the Humanoid one frame to face the outgoing edge before the jump pulse.
+		if not alive() then
+			return false
+		end
+		humanoid:Move(direction, false)
+		frame:Wait()
+		if not alive() then
+			humanoid:Move(Vector3.zero, false)
+			return false
+		end
+		if not (humanoid.FloorMaterial == Enum.Material.Air) then
+			humanoid.Jump = true
+			frame:Wait()
+			humanoid.Jump = false
+		end
+
+		local started = os.clock()
+		local distance = flat(point).Magnitude
+		local limit = started + math.clamp(distance / math.max(12, humanoid.WalkSpeed) * 2.5 + 2, 3, 8)
+		local bestDistance, lastProgress = distance, started
+		while alive() and flat(point).Magnitude > 3.5 and os.clock() < limit do
+			-- Keep the direction of this authored jump edge during the jump. Re-aiming at
+			-- the target every frame can cause an abrupt mid-air turn at narrow platforms.
+			humanoid:Move(direction, false)
+			frame:Wait()
+			local currentDistance = flat(point).Magnitude
+			if currentDistance < bestDistance - 0.15 then
+				bestDistance, lastProgress = currentDistance, os.clock()
+			elseif os.clock() - lastProgress > 1.5 then
+				humanoid:Move(Vector3.zero, false)
+				return nil
+			end
+		end
+		humanoid:Move(Vector3.zero, false)
+		if not alive() then
+			return false
+		end
+		if flat(point).Magnitude > 4.5 then
+			return nil
+		end
+		if not land() then
+			return false
+		end
+		-- Landing momentum can carry the avatar beyond the platform edge; only accept this
+		-- graph node if the character is still close after the jump has actually finished.
+		return flat(point).Magnitude <= 5
 	end
+
 	local startY, previous, stalled = root.Position.Y, root.Position, 0
 	local started = os.clock()
 	local limit = started + flat(point).Magnitude / math.max(16, humanoid.WalkSpeed) + 3
@@ -5437,18 +5524,49 @@ function App:FollowAtlasRoute(route, generation, serial, interrupt, deadline)
 		end
 		return alive()
 	end
-	-- Steers toward a point for a fixed time or until within four studs.
+	-- Steers toward a point for a fixed time or until within four studs. For multi-jump
+	-- links, issue at most one jump per grounded cycle; setting Jump=true every render frame
+	-- can queue another jump the instant the avatar lands and throw it off a narrow platform.
 	local function steer(point, seconds, jumpWhenOff)
 		local limit = os.clock() + seconds
+		local wasAirborne = airborne()
+		local jumpedThisGrounding = false
 		while alive() and os.clock() < limit do
 			local offset = flat(point)
 			if offset.Magnitude < 4 then
 				return true
 			end
 			if jumpWhenOff and math.abs(root.Position.Y - point.Y) > 2 then
-				humanoid.Jump = true
+				local inAir = airborne()
+				if inAir then
+					wasAirborne = true
+				elseif wasAirborne then
+					wasAirborne = false
+					jumpedThisGrounding = false
+				end
+				if not inAir and humanoid.FloorMaterial ~= Enum.Material.Air and not jumpedThisGrounding then
+					humanoid:Move(Vector3.zero, false)
+					frame:Wait()
+					if not alive() then
+						return false
+					end
+					local aligned = flat(point)
+					if aligned.Magnitude > 0.1 then
+						humanoid:Move(aligned.Unit, false)
+						frame:Wait()
+						if alive() and not airborne() and humanoid.FloorMaterial ~= Enum.Material.Air then
+							humanoid.Jump = true
+							frame:Wait()
+							humanoid.Jump = false
+							jumpedThisGrounding = true
+						end
+					end
+				else
+					humanoid:Move(offset.Unit, false)
+				end
+			else
+				humanoid:Move(offset.Unit, false)
 			end
-			humanoid:Move(offset.Unit, false)
 			frame:Wait()
 		end
 		return alive()
