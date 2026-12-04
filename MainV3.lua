@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.33-vic-spike-dodge"
+getgenv()._bhMainRelease = "2.15.33"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
