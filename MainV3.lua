@@ -1698,7 +1698,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.47-red-cannon-approach",
+	Version = "2.15.48-live-monitors",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4403,6 +4403,10 @@ function App:Log(text)
 	end
 	if self.LogLabel then
 		self.LogLabel.Text = table.concat(self.Logs, "\n")
+	end
+	-- The optional live log window reads the same scrubbed in-memory log buffer.
+	if self.UI and self.UI.RefreshLogMonitor then
+		pcall(self.UI.RefreshLogMonitor, self.UI)
 	end
 end
 
@@ -9252,6 +9256,71 @@ function Backend:NextEvent()
 	return best
 end
 
+-- Read-only view of eligible reports for the in-game queue monitor. This deliberately
+-- mirrors NextEvent's eligibility checks but keeps lower numeric priorities visible as queued items.
+function Backend:QueueSnapshot()
+	local snapshot = {}
+	if App.Config.nobackend or App.Config.room == "" then
+		return snapshot
+	end
+	local room, now = App.Room, os.time()
+	local zones = workspace:FindFirstChild("FlowerZones")
+	local nextEvent = self:NextEvent()
+	for key, event in pairs(room.events) do
+		local skippedAt = room.skipped and room.skipped[event.job]
+		local field = zones and zones:FindFirstChild(event.field)
+		local matching = Logic.modeEnabled(App.Config, event.kind)
+			and event.job ~= App.Job
+			and now - event.last < Logic.REPORT_TTL
+			and (not skippedAt or now - skippedAt >= 240)
+			and (not field or App:FieldAllowed(field, event.kind == "spr" and App.Config.fieldsoff or nil))
+		if event.kind == "mon" then
+			matching = matching and App:BeeCount() >= 25
+		elseif event.kind == "vic" then
+			matching = matching and (Logic.vicAllowed(App.Config, event.lvl, event.gifted)
+				or Logic.isStarPriorityTarget(App.Config, "vic", event))
+		elseif event.kind == "wnd" then
+			matching = matching and (Logic.windyAllowed(App.Config, event.lvl)
+				or Logic.isStarPriorityTarget(App.Config, "wnd", event))
+		elseif event.kind == "spr" then
+			matching = matching and (Logic.sproutAllowed(App.Config, event.rarity)
+				or Logic.isStarPriorityTarget(App.Config, "spr", event))
+		end
+		if matching then
+			local star = Logic.isStarPriorityTarget(App.Config, event.kind, event)
+			snapshot[#snapshot + 1] = {
+				key = key,
+				event = event,
+				priority = Logic.targetPriority(App.Config, event.kind, event),
+				star = star,
+				isNext = event == nextEvent,
+				age = math.max(0, now - (tonumber(event.last) or now)),
+				remaining = math.max(0, Logic.REPORT_TTL - math.max(0, now - (tonumber(event.last) or now))),
+			}
+		end
+	end
+	table.sort(snapshot, function(a, b)
+		if a.star ~= b.star then
+			return a.star
+		end
+		if a.priority ~= b.priority then
+			return a.priority > b.priority
+		end
+		if a.event.kind == b.event.kind then
+			if Logic.eventBefore(a.event, b.event, App.Stats and App.Stats.vicodds, App.Config) then
+				return true
+			elseif Logic.eventBefore(b.event, a.event, App.Stats and App.Stats.vicodds, App.Config) then
+				return false
+			end
+		end
+		if a.event.last ~= b.event.last then
+			return a.event.last > b.event.last
+		end
+		return tostring(a.event.kind) < tostring(b.event.kind)
+	end)
+	return snapshot
+end
+
 function Backend:DashboardCode()
 	if self.Code then
 		return self.Code
@@ -13246,9 +13315,246 @@ function UI:BuildSummary(card)
 	end, { Name = "ResetSessionStats", TextSize = 13, Size = UDim2.new(1, 0, 0, 32) })
 end
 
+-- Optional live monitor windows. They are read-only and use App.Logs / Backend room state directly.
+function UI:BuildMonitorPanel(kind, title, offsetY)
+	local panel = self:Create("Frame", {
+		Name = "BubbleHop" .. (kind == "log" and "LogWindow" or "QueueWindow"),
+		Active = true,
+		Visible = false,
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -12, 1, -12),
+		Size = UDim2.fromOffset(322, 206),
+		BackgroundColor3 = T.Window,
+		BorderSizePixel = 0,
+		ZIndex = 20,
+	}, self.Gui)
+	self:Corner(panel, 10)
+	self:Stroke(panel, T.Accent)
+	local scale = self:Create("UIScale", { Scale = 1 }, panel)
+	local header = self:Create("Frame", {
+		Name = "Header",
+		BackgroundColor3 = T.Sidebar,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 34),
+		ZIndex = 21,
+	}, panel)
+	self:Corner(header, 9)
+	local heading = self:Label(header, title, {
+		FontFace = font("Bold"),
+		TextSize = 13,
+		Position = UDim2.fromOffset(10, 0),
+		Size = UDim2.new(1, -48, 1, 0),
+		ZIndex = 22,
+	})
+	local close = self:Create("TextButton", {
+		Name = "Close",
+		Text = "×",
+		FontFace = font("Bold"),
+		TextSize = 20,
+		TextColor3 = T.Muted,
+		BackgroundColor3 = T.Control,
+		BorderSizePixel = 0,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -6, 0.5, 0),
+		Size = UDim2.fromOffset(25, 25),
+		ZIndex = 22,
+	}, header)
+	self:Corner(close, 6)
+	local scroll = self:Create("ScrollingFrame", {
+		Name = "ContentScroll",
+		Active = true,
+		BackgroundColor3 = T.Tile,
+		BorderSizePixel = 0,
+		Position = UDim2.fromOffset(8, 41),
+		Size = UDim2.new(1, -16, 1, -49),
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = T.Control,
+		ElasticBehavior = Enum.ElasticBehavior.Never,
+		ZIndex = 21,
+	}, panel)
+	self:Corner(scroll, 6)
+	local text = self:Label(scroll, "Waiting for data...", {
+		Name = "Content",
+		FontFace = font(),
+		TextSize = 11,
+		TextColor3 = T.Text,
+		TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Position = UDim2.fromOffset(8, 7),
+		Size = UDim2.new(1, -16, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		ZIndex = 22,
+	})
+	self.MonitorWindows = self.MonitorWindows or {}
+	self.MonitorWindows[kind] = { Frame = panel, Scale = scale, Scroll = scroll, Text = text, OffsetY = offsetY or 0 }
+	self:On(close, function()
+		panel.Visible = false
+		self:RefreshMonitorButtonLabels()
+		self:LayoutMonitorWindows()
+	end)
+	return panel
+end
+
+function UI:LayoutMonitorWindows()
+	if not self.MonitorWindows then
+		return
+	end
+	local viewport = self:Viewport()
+	local width, height, gap, margin = 322, 206, 8, 12
+	local count = (self.MonitorWindows.log and self.MonitorWindows.log.Frame.Visible and 1 or 0)
+		+ (self.MonitorWindows.queue and self.MonitorWindows.queue.Frame.Visible and 1 or 0)
+	local scale = math.min(1, math.max(0.55, (viewport.X - 2 * margin) / width))
+	if count > 0 then
+		scale = math.min(scale, math.max(0.55, (viewport.Y - 2 * margin - gap * (count - 1)) / (height * count)))
+	end
+	local visibleIndex = 0
+	for _, kind in ipairs({ "queue", "log" }) do
+		local item = self.MonitorWindows[kind]
+		if item then
+			item.Scale.Scale = scale
+			if item.Frame.Visible then
+				local y = margin + visibleIndex * (height * scale + gap)
+				item.Frame.Position = UDim2.new(1, -margin, 1, -y)
+				visibleIndex += 1
+			end
+		end
+	end
+end
+
+function UI:RefreshMonitorButtonLabels()
+	if self.MonitorLogButton and self.MonitorWindows and self.MonitorWindows.log then
+		self.MonitorLogButton.Text = self.MonitorWindows.log.Frame.Visible and "Close live log window" or "Open live log window"
+	end
+	if self.MonitorQueueButton and self.MonitorWindows and self.MonitorWindows.queue then
+		self.MonitorQueueButton.Text = self.MonitorWindows.queue.Frame.Visible and "Close target queue" or "Open target queue"
+	end
+end
+
+function UI:ToggleMonitorWindow(kind)
+	local item = self.MonitorWindows and self.MonitorWindows[kind]
+	if not item then
+		return
+	end
+	item.Frame.Visible = not item.Frame.Visible
+	self:LayoutMonitorWindows()
+	self:RefreshMonitorButtonLabels()
+	if item.Frame.Visible then
+		if kind == "log" then
+			self:RefreshLogMonitor()
+		else
+			self:RefreshQueueMonitor()
+		end
+	end
+end
+
+function UI:RefreshLogMonitor()
+	local item = self.MonitorWindows and self.MonitorWindows.log
+	if not item or not item.Frame.Visible then
+		return
+	end
+	local source = App.Logs or {}
+	local lines = {}
+	for index = 1, math.min(60, #source) do
+		lines[#lines + 1] = tostring(source[index]):sub(1, 260)
+	end
+	local wasAtTop = item.Scroll.CanvasPosition.Y <= 8
+	item.Text.Text = #lines > 0 and table.concat(lines, "\n") or "No log entries yet."
+	if wasAtTop then
+		item.Scroll.CanvasPosition = Vector2.zero
+	end
+end
+
+function UI:RefreshQueueMonitor()
+	local item = self.MonitorWindows and self.MonitorWindows.queue
+	if not item or not item.Frame.Visible then
+		return
+	end
+	local lines = {}
+	lines[#lines + 1] = "STATUS  " .. tostring(App.Status or "Unknown")
+	local current = App.ActiveTarget
+	if current then
+		local name = current.kind == "vic" and ((current.gifted and "Gifted " or "") .. "Vicious L" .. tostring(current.level or "?"))
+			or current.kind == "spr" and ((current.rarity or "") .. " Sprout")
+			or current.kind == "wnd" and "Windy Bee"
+			or current.kind == "mon" and "Mondo Chick" or "Active target"
+		lines[#lines + 1] = "CURRENT  " .. name .. (current.field and current.field.Name and (" · " .. current.field.Name) or "")
+	elseif App.ArrivalLock then
+		lines[#lines + 1] = "CURRENT  Validated Vicious target"
+	elseif App.Take then
+		lines[#lines + 1] = "CURRENT  Checking reported " .. (({ vic = "Vicious Bee", spr = "sprout", wnd = "Windy Bee", mon = "Mondo Chick" })[App.Take.kind] or "target")
+	else
+		lines[#lines + 1] = "CURRENT  No committed target"
+	end
+	local snapshot = Backend:QueueSnapshot()
+	lines[#lines + 1] = ""
+	lines[#lines + 1] = ("PENDING REPORTS  %d  ·  expiry %ds"):format(#snapshot, Logic.REPORT_TTL)
+	if #snapshot == 0 then
+		lines[#lines + 1] = "No eligible reports in the current room."
+	else
+		for index = 1, math.min(30, #snapshot) do
+			local entry, event = snapshot[index], snapshot[index].event
+			local label
+			if event.kind == "vic" then
+				label = (event.gifted and "Gifted " or "") .. "Vicious L" .. tostring(event.lvl or "?")
+			elseif event.kind == "spr" then
+				label = tostring(event.rarity or "Unknown") .. " Sprout"
+			elseif event.kind == "wnd" then
+				label = "Windy Bee L" .. tostring(event.lvl or "?")
+			else
+				label = "Mondo Chick"
+			end
+			local marker = entry.star and "★ STAR" or (entry.isNext and "NEXT" or ("P" .. tostring(entry.priority) .. "/10"))
+			local detail = (event.field or "Unknown field") .. " · " .. tostring(event.by or "searcher")
+			lines[#lines + 1] = ("%02d  %s  %s"):format(index, marker, label)
+			lines[#lines + 1] = ("    %s  ·  %ds left"):format(detail, entry.remaining)
+		end
+		if #snapshot > 30 then
+			lines[#lines + 1] = ("… and %d more queued reports"):format(#snapshot - 30)
+		end
+	end
+	local wasAtTop = item.Scroll.CanvasPosition.Y <= 8
+	item.Text.Text = table.concat(lines, "\n")
+	if wasAtTop then
+		item.Scroll.CanvasPosition = Vector2.zero
+	end
+end
+
+function UI:BuildMonitorWindows()
+	self.MonitorWindows = {}
+	self:BuildMonitorPanel("queue", "TARGET QUEUE", 0)
+	self:BuildMonitorPanel("log", "LIVE ACTIVITY LOG", 1)
+	self:LayoutMonitorWindows()
+	self:RefreshMonitorButtonLabels()
+	if not self.MonitorRefreshStarted then
+		self.MonitorRefreshStarted = true
+		task.spawn(function()
+			while App.Alive and self.Gui and self.Gui.Parent do
+				if self.MonitorWindows.queue and self.MonitorWindows.queue.Frame.Visible then
+					pcall(self.RefreshQueueMonitor, self)
+				end
+				if self.MonitorWindows.log and self.MonitorWindows.log.Frame.Visible then
+					pcall(self.RefreshLogMonitor, self)
+				end
+				task.wait(1)
+			end
+		end)
+	end
+end
+
 function UI:BuildMainPage()
 	local page = self:Page("main", "Main", "OVERVIEW")
 	self:BuildStatusCard(page)
+	local monitors = self:Card(page, "Live monitors")
+	self.MonitorLogButton = self:WideButton(monitors, "Open live log window", nil, function()
+		self:ToggleMonitorWindow("log")
+	end, { TextSize = 12, Size = UDim2.new(1, 0, 0, 30) })
+	self.MonitorQueueButton = self:WideButton(monitors, "Open target queue", nil, function()
+		self:ToggleMonitorWindow("queue")
+	end, { TextSize = 12, Size = UDim2.new(1, 0, 0, 30) })
 	local targets = self:Card(page)
 	self:Toggle(targets, "Vicious Bee hop", "hopvic")
 	self:Toggle(targets, "Sprout hop", "hopsprouts")
@@ -13784,6 +14090,7 @@ function UI:Build()
 	self:BuildPlantersPage()
 	self:BuildUtilityPage()
 	self:BuildSettingsPage()
+	self:BuildMonitorWindows()
 	App.UIStage = "logo"
 	self:BuildMinimized(self:BuildLogo())
 	self:BindInput()
@@ -13871,6 +14178,7 @@ function UI:BindInput()
 	end)
 	App:Connect(self.Gui:GetPropertyChangedSignal("AbsoluteSize"), function()
 		self:Layout()
+		self:LayoutMonitorWindows()
 	end)
 end
 
