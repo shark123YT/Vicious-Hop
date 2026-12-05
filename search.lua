@@ -1,4 +1,4 @@
-getgenv()._bhSearcherRelease = "1.27"
+getgenv()._bhSearcherRelease = "1.28"
 if game.PlaceId ~= 1537690962 then
 	return
 end
@@ -10,6 +10,9 @@ do
 	end
 end
 local Env = getgenv and getgenv() or _G
+-- Fixed master key shared with the BubbleHop Main script; do not put it in the launcher.
+local MASTER_KEY = "bhm_d11fc0f22f7e1cdf90d66dffbfed041bcc1c890dc2cead2bd6e89a896bd0ab57"
+Env.master_key = MASTER_KEY
 local Players = game:GetService("Players")
 local Http = game:GetService("HttpService")
 local Teleport = game:GetService("TeleportService")
@@ -56,7 +59,7 @@ local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_tele
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
 local URL = "https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/Searcher.lua"
-local VERSION = "1.27"
+local VERSION = "1.28"
 local SOURCE = "BubbleHop/searcher_source.lua"
 local PREFIX = "BubbleHop/searcher-" .. Player.UserId
 local FINDING_TTL = 240
