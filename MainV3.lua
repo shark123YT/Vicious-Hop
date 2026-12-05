@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.52-red-cannon-patient-approach"
+getgenv()._bhMainRelease = "2.15.53-legacy-cannon-walk"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1718,7 +1718,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.52-red-cannon-patient-approach",
+	Version = "2.15.53-legacy-cannon-walk",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -5518,146 +5518,45 @@ function App:UseToy(name, alive, frame)
 		return false
 	end
 
-	local function inActivationRange()
-		if not root.Parent then
-			return false
-		end
-		local delta = root.Position - platform.Position
-		local horizontal = Vector3.new(delta.X, 0, delta.Z).Magnitude
-		local standingY = platform.Position.Y + platform.Size.Y * 0.5 + humanoid.HipHeight + root.Size.Y * 0.5
-		local padRadius = math.clamp(math.min(platform.Size.X, platform.Size.Z) * 0.42, 3.5, 5.25)
-		return horizontal <= padRadius and math.abs(root.Position.Y - standingY) <= 3.25
-	end
-
-	if name == "Red Cannon" and not inActivationRange() then
-		-- Try the platform centre first, then eight nearby positions. The previous cardinal-only
-		-- approach could repeatedly choose a side blocked by the cannon housing or nearby wall.
-		-- Points are expressed in platform-local space so rotated platforms are handled correctly.
-		local pathService = Services.PathfindingService
-		local yOffset = platform.Size.Y * 0.5 + humanoid.HipHeight + root.Size.Y * 0.5 + 0.15
-		local approachRadius = math.clamp(math.min(platform.Size.X, platform.Size.Z) * 0.22, 0.9, 1.8)
-		local offsets = {
-			Vector3.zero,
-			Vector3.new(approachRadius, 0, 0),
-			Vector3.new(-approachRadius, 0, 0),
-			Vector3.new(0, 0, approachRadius),
-			Vector3.new(0, 0, -approachRadius),
-			Vector3.new(approachRadius * 0.707, 0, approachRadius * 0.707),
-			Vector3.new(-approachRadius * 0.707, 0, approachRadius * 0.707),
-			Vector3.new(approachRadius * 0.707, 0, -approachRadius * 0.707),
-			Vector3.new(-approachRadius * 0.707, 0, -approachRadius * 0.707),
-		}
-		local candidates = {}
-		for _, offset in ipairs(offsets) do
-			local point = platform.CFrame:PointToWorldSpace(offset + Vector3.new(0, yOffset, 0))
-			local distance = (root.Position - point).Magnitude
-			if (point - platform.Position).Magnitude <= 5.75 then
-				candidates[#candidates + 1] = { point = point, distance = distance }
+	if name == "Red Cannon" then
+		-- Match the previously reliable Atlas approach: ordinary Humanoid steering toward
+		-- the platform, stopping within eight studs. No TweenService, custom flight mover,
+		-- CFrame repositioning, or physics constraints are used to reach the cannon.
+		local target = platform.Position
+		local started, previous, stalled = os.clock(), root.Position, 0
+		self:Log("Red Cannon: using legacy Humanoid walk-in approach")
+		while (root.Position - target).Magnitude > 8 do
+			if not alive() or os.clock() - started > 6 then
+				humanoid:Move(Vector3.zero, false)
+				self:Log("Red Cannon: legacy walk-in timed out before reaching activation range")
+				return false
 			end
-		end
-		table.sort(candidates, function(a, b)
-			return a.distance < b.distance
-		end)
-
-		local started = os.clock()
-		local approached = false
-		self:Log("Red Cannon: calculating a reachable platform approach")
-		for candidateIndex, candidate in ipairs(candidates) do
-			if candidateIndex > 9 or not alive() or os.clock() - started > 75 then
-				break
-			end
-			local path = pathService:CreatePath({
-				AgentRadius = 2,
-				AgentHeight = 5,
-				AgentCanJump = true,
-				AgentCanClimb = true,
-				WaypointSpacing = 3,
-			})
-			local computed, computeError = pcall(function()
-				path:ComputeAsync(root.Position, candidate.point)
-			end)
-			if computed and path.Status == Enum.PathStatus.Success then
-				local waypoints = path:GetWaypoints()
-				local blockedAt, currentIndex = nil, 1
-				local blockedConnection = path.Blocked:Connect(function(waypointIndex)
-					if waypointIndex >= currentIndex then
-						blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
-					end
-				end)
-				local routeOK = true
-				for waypointIndex, waypoint in ipairs(waypoints) do
-					currentIndex = waypointIndex
-					if not alive() or (blockedAt and blockedAt >= waypointIndex) then
-						routeOK = false
-						break
-					end
-					local waypointRadius = waypointIndex == #waypoints and 1.25 or 2.5
-					local distance = (root.Position - waypoint.Position).Magnitude
-					if distance > waypointRadius then
-						if waypoint.Action == Enum.PathWaypointAction.Jump and humanoid.FloorMaterial ~= Enum.Material.Air then
-							humanoid.Jump = true
-							frame:Wait()
-							humanoid.Jump = false
-						end
-						humanoid:MoveTo(waypoint.Position)
-						local speed = math.max(8, humanoid.WalkSpeed)
-						local waypointStarted = os.clock()
-						local deadline = waypointStarted + math.clamp(distance / speed * 3 + 10, 14, 36)
-						local refreshAt = waypointStarted + 4
-						local bestDistance, lastProgressAt = distance, waypointStarted
-						while alive()
-							and (root.Position - waypoint.Position).Magnitude > waypointRadius
-							and os.clock() < deadline
-							and not (blockedAt and blockedAt >= waypointIndex)
-						do
-							local now = os.clock()
-							if now >= refreshAt then
-								humanoid:MoveTo(waypoint.Position)
-								refreshAt = now + 4
-							end
-							local currentDistance = (root.Position - waypoint.Position).Magnitude
-							if currentDistance < bestDistance - 0.2 then
-								bestDistance, lastProgressAt = currentDistance, now
-							elseif now - lastProgressAt >= 12 then
-								routeOK = false
-								break
-							end
-							frame:Wait()
-						end
-						if not routeOK or not alive()
-							or (blockedAt and blockedAt >= waypointIndex)
-							or (root.Position - waypoint.Position).Magnitude > waypointRadius + 0.9
-						then
-							routeOK = false
-							break
-						end
-					end
-				end
-				blockedConnection:Disconnect()
-				if routeOK and alive() and inActivationRange() then
-					approached = true
-					self:Log("Red Cannon: reached activation range")
-					break
-				end
+			local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
+			if offset.Magnitude > 0.1 then
+				humanoid:Move(offset.Unit, false)
 			else
-				self:Log("Red Cannon: path computation failed" .. (computeError and (" - " .. tostring(computeError)) or ""))
-			end
-			if not approached and alive() then
-				humanoid:MoveTo(root.Position)
 				humanoid:Move(Vector3.zero, false)
 			end
+			local elapsed = frame:Wait()
+			if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
+				stalled += tonumber(elapsed) or 1 / 60
+				if stalled > 0.3 then
+					humanoid:Move(Vector3.zero, false)
+					self:Log("Red Cannon: legacy walk-in detected no movement")
+					return false
+				end
+			else
+				previous, stalled = root.Position, 0
+			end
 		end
-		if not approached and not inActivationRange() then
-			humanoid:MoveTo(root.Position)
-			humanoid:Move(Vector3.zero, false)
-			self:Log("Red Cannon: no reachable approach point; returning route failure")
-			return false
-		end
-	elseif not inActivationRange() then
-		-- Existing approach for all non-Red-Cannon toys.
+		humanoid:Move(Vector3.zero, false)
+		self:Log("Red Cannon: legacy walk-in reached the eight-stud activation range")
+	else
+		-- Keep the existing approach for the other in-game toys unchanged.
 		local target, started, previous, stalled = platform.Position, os.clock(), root.Position, 0
-		while not inActivationRange() do
+		while (root.Position - target).Magnitude > 8 do
 			if not alive() or os.clock() - started > 6 then
+				humanoid:Move(Vector3.zero, false)
 				return false
 			end
 			local offset = Vector3.new(target.X - root.Position.X, 0, target.Z - root.Position.Z)
@@ -5668,34 +5567,32 @@ function App:UseToy(name, alive, frame)
 			if os.clock() - started > 0.2 and (root.Position - previous).Magnitude < 0.1 then
 				stalled += tonumber(elapsed) or 1 / 60
 				if stalled > 0.3 then
+					humanoid:Move(Vector3.zero, false)
 					return false
 				end
 			else
 				previous, stalled = root.Position, 0
 			end
 		end
+		humanoid:Move(Vector3.zero, false)
 	end
 
 	-- Stand still and become grounded before pressing the toy. ButtonEffect can return nil on
 	-- success; only an explicit false or a thrown error is treated as an immediate rejection.
-	humanoid:MoveTo(root.Position)
-	humanoid:Move(Vector3.zero, false)
-	if name == "Red Cannon" then self:Log("Red Cannon: on approach pad; waiting for grounded/ready state") end
 	local groundedDeadline = os.clock() + 5.5
 	while alive() and humanoid.FloorMaterial == Enum.Material.Air and os.clock() < groundedDeadline do
 		frame:Wait()
 	end
-	if not alive() then
+	if not alive() or humanoid.FloorMaterial == Enum.Material.Air then
+		if name == "Red Cannon" then
+			self:Log("Red Cannon: still airborne after waiting to settle")
+		end
 		return false
 	end
-	if name == "Red Cannon" and humanoid.FloorMaterial == Enum.Material.Air then
-		self:Log("Red Cannon: character was not grounded on the platform; retrying route")
-		return false
-	end
+
 	local ok, _, color = pcall(module.ButtonText, Player, toy)
 	if name == "Red Cannon" then
-		-- Arrival on the edge of the pad can precede the toy's local interaction state.
-		-- Give replication and the character's final settling a few seconds before rejecting it.
+		-- Give the game's local interaction state time to replicate after stepping into range.
 		local readyDeadline = os.clock() + 5
 		while alive() and (not ok or color == "Red") and os.clock() < readyDeadline do
 			task.wait(0.25)
@@ -5704,12 +5601,12 @@ function App:UseToy(name, alive, frame)
 	end
 	if not ok or color == "Red" then
 		if name == "Red Cannon" then
-			self:Log("Red Cannon: button remained unavailable after settling on the pad")
+			self:Log("Red Cannon: button remained unavailable after settling")
 		end
 		return false
 	end
 
-	local launchOrigin = name == "Red Cannon" and root.Position or nil	
+	local launchOrigin = name == "Red Cannon" and root.Position or nil
 	local effectOK, effectResult = pcall(module.ButtonEffect, Player, toy)
 	if not effectOK or effectResult == false then
 		if name == "Red Cannon" then
@@ -5719,45 +5616,35 @@ function App:UseToy(name, alive, frame)
 	end
 
 	if name == "Red Cannon" then
-		-- Do not report the shortcut as successful merely because ButtonEffect did not throw.
-		-- Confirm the game actually launched the character before the route planner proceeds.
-		local launchDeadline = os.clock() + 6
-		local launched = false
-		while alive() and os.clock() < launchDeadline do
-			local rise = root.Position.Y - launchOrigin.Y
-			local velocity = root.AssemblyLinearVelocity
-			local state = humanoid:GetState()
-			if rise >= 2.25 or velocity.Y >= 18
-				or ((state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping) and rise >= 1.25)
-			then
-				launched = true
-				break
+		-- Confirm that the in-game cannon actually launched the character before the route
+		-- advances to its ordinary, game-provided glider segment.
+		local function waitForLaunch(seconds)
+			local deadline = os.clock() + seconds
+			while alive() and os.clock() < deadline do
+				local rise = root.Position.Y - launchOrigin.Y
+				local velocity = root.AssemblyLinearVelocity
+				local state = humanoid:GetState()
+				if rise >= 2.25 or velocity.Y >= 18
+					or ((state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping) and rise >= 1.25)
+				then
+					return true
+				end
+				frame:Wait()
 			end
-			frame:Wait()
+			return false
 		end
+
+		local launched = waitForLaunch(6)
 		if not launched and alive() then
-			-- Let the first cannon activation settle before considering one guarded retry.
 			task.wait(0.75)
 			local retryOK, _, retryColor = pcall(module.ButtonText, Player, toy)
-			if retryOK and retryColor ~= "Red" and inActivationRange() and humanoid.FloorMaterial ~= Enum.Material.Air then
+			if retryOK and retryColor ~= "Red" and humanoid.FloorMaterial ~= Enum.Material.Air then
 				pcall(module.ButtonEffect, Player, toy)
-				local retryDeadline = os.clock() + 5.5
-				while alive() and os.clock() < retryDeadline do
-					local rise = root.Position.Y - launchOrigin.Y
-					local velocity = root.AssemblyLinearVelocity
-					local state = humanoid:GetState()
-					if rise >= 2.25 or velocity.Y >= 18
-						or ((state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping) and rise >= 1.25)
-					then
-						launched = true
-						break
-					end
-					frame:Wait()
-				end
+				launched = waitForLaunch(5.5)
 			end
 		end
 		if not launched then
-			self:Log("Red Cannon: remained on/near the pad but no launch was confirmed after extended waits; rejecting shortcut")
+			self:Log("Red Cannon: no launch detected after activation; rejecting shortcut")
 			return false
 		end
 		self:Log("Red Cannon: launch confirmed")
