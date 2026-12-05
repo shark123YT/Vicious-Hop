@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.56-legacy-cannon-walk-masterkey-default"
+getgenv()._bhMainRelease = "2.15.53-legacy-cannon-walk"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -83,8 +83,6 @@ local QueueTeleport = queue_on_teleport
 	or (syn and syn.queue_on_teleport)
 	or (fluxus and fluxus.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
-local MASTER_KEY = "bhm_d11fc0f22f7e1cdf90d66dffbfed041bcc1c890dc2cead2bd6e89a896bd0ab57"
-Environment.master_key = MASTER_KEY
 local SOURCE_MARKER = "BUBBLEHOP_READABLE_BUILD_2"
 local CANONICAL_SOURCE_URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"
 
@@ -1720,7 +1718,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.56-legacy-cannon-walk-masterkey-default",
+	Version = "2.15.53-legacy-cannon-walk",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4418,7 +4416,7 @@ end
 
 function App:DiagnosticText(value)
 	local config = self.Config or {}
-	return safeDiagnostic(value, CLIENT_KEY, MASTER_KEY, self.PersonalRoom, self.Backend and self.Backend.Code, config.hook, config.room)
+	return safeDiagnostic(value, CLIENT_KEY, self.PersonalRoom, self.Backend and self.Backend.Code, config.hook, config.room)
 end
 
 function App:Log(text)
@@ -4606,7 +4604,7 @@ function App:Load()
 	self.Stats.matchmade = nil
 	self.SeenServers[self.Job] = os.time()
 	self.RoomOverride = self:SavedRoomOverride()
-	self.Config.room = self.RoomOverride or MASTER_KEY
+	self.Config.room = self.RoomOverride or self:PersonalRoomKey()
 	self.ActiveClock = os.clock()
 	self.Stats.on = false
 end
@@ -4775,19 +4773,20 @@ function App:SavedRoomOverride()
 end
 
 function App:SetRoomOverride(key)
-	-- No argument means explicitly select this account's generated personal key.
-	if key == nil then
-		key = self:PersonalRoomKey()
-	else
+	if key ~= nil then
 		key = key:match("^%s*(.-)%s*$")
+		if not validRoomKey(key) then
+			return false, "Paste the room key copied from your old Main."
+		end
 	end
-	if not validRoomKey(key) then
-		return false, "Paste the room key copied from your old Main."
+	local personal = self:PersonalRoomKey()
+	if key == personal then
+		key = nil
 	end
-	if not self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key, true) then
+	if not self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key or "", true) then
 		return false, "Could not save your room choice."
 	end
-	self.RoomOverride, self.PendingRoom = key, key
+	self.RoomOverride, self.PendingRoom = key, key or personal
 	self:ApplyPendingRoom()
 	return true
 end
@@ -4828,19 +4827,13 @@ function App:PersonalRoomKey()
 end
 
 function App:ResetRoomKey()
-	local previousPersonal = self:PersonalRoomKey()
+	self:PersonalRoomKey()
 	local key = "bh_" .. Player.UserId .. "_" .. Http:GenerateGUID(false):gsub("%-", ""):lower():sub(1, 24)
 	if not self:Write(self.Folder .. "/room_" .. Player.UserId .. ".txt", key, true) then
 		return false, "Could not save a new room key"
 	end
 	self.PersonalRoom, self.Stats.personalRoom, self.RoomKeySaved = key, key, true
-	-- Only switch the active room when the personal key was actually selected. Resetting it
-	-- while using the master room must not move this Main out of the master room.
-	if self.RoomOverride == previousPersonal then
-		self.RoomOverride = key
-		self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key, true)
-	end
-	if self.Config.room == previousPersonal then
+	if not self.RoomOverride then
 		self.PendingRoom = key
 		self:ApplyPendingRoom()
 	end
@@ -13909,13 +13902,6 @@ function UI:BuildSettingsPage()
 			self:RefreshConfigExport()
 		end },
 	}, 32, 13, 7)
-	self:WideButton(room, "Use fixed master key", "accent", function()
-		local ok, reason = App:SetRoomOverride(MASTER_KEY)
-		local message = App.Config.nobackend and "Master room saved. Turn off No Backend to use it."
-			or App.PendingRoom and "Master room saved. Switching after the current task."
-			or "Using the fixed master room key."
-		self:Feedback(ok and message or reason, ok)
-	end, { Size = UDim2.new(1, 0, 0, 26) })
 	local existingKey = self:Input(room, "Paste the room key from your old Main")
 	self:Buttons(room, {
 		{ "Use existing room key", nil, function()
