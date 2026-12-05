@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.56-legacy-cannon-walk-masterkey-default"
+getgenv()._bhMainRelease = "2.15.57-legacy-cannon-walk-dual-room"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -4827,6 +4827,16 @@ function App:PersonalRoomKey()
 	return saved
 end
 
+-- The regular room is the launcher-provided key when available (the same key old Searchers use),
+-- otherwise this account's saved generated key. The fixed master room is subscribed separately.
+function App:RegularRoomKey()
+	local supplied = Environment.room_key
+	if validRoomKey(supplied) and supplied ~= MASTER_KEY then
+		return supplied
+	end
+	return self:PersonalRoomKey()
+end
+
 function App:ResetRoomKey()
 	local previousPersonal = self:PersonalRoomKey()
 	local key = "bh_" .. Player.UserId .. "_" .. Http:GenerateGUID(false):gsub("%-", ""):lower():sub(1, 24)
@@ -9058,15 +9068,51 @@ function Backend:Request(path, payload, timeout, attempts)
 end
 
 function Backend:Publish(message, timeout)
-	if App.Config.room == "" then
+	if App.Config.nobackend then
 		return false
 	end
-	local response = self:Request("/" .. Logic.topic(App.Config.room), message, timeout, timeout and 1 or 2)
-	return response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
+	local destinations, included = {}, {}
+	local function add(roomKey)
+		if type(roomKey) == "string" and #roomKey > 0 and not included[roomKey] then
+			included[roomKey] = true
+			destinations[#destinations + 1] = roomKey
+		end
+	end
+	-- Always mirror room traffic to the owner's fixed master room and regular room.
+	-- The selected room is retained as an extra destination for an explicitly selected legacy room.
+	add(MASTER_KEY)
+	add(App:RegularRoomKey())
+	add(App.Config.room)
+	if #destinations == 0 then
+		return false
+	end
+	local results, pending = {}, #destinations
+	local requestTimeout = timeout or 6
+	for index, roomKey in ipairs(destinations) do
+		task.spawn(function()
+			local response = self:Request("/" .. Logic.topic(roomKey), message, requestTimeout, timeout and 1 or 2)
+			results[index] = response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
+			pending -= 1
+		end)
+	end
+	local deadline = os.clock() + requestTimeout * (timeout and 1 or 2) + 2
+	while pending > 0 and App:OwnsClient() and os.clock() < deadline do
+		task.wait(0.025)
+	end
+	if pending > 0 then
+		return false
+	end
+	for index = 1, #destinations do
+		if results[index] ~= true then
+			return false
+		end
+	end
+	return true
 end
 
-function Backend:HandleEnvelope(envelope)
+function Backend:HandleEnvelope(envelope, sourceRoom)
 	local room = App.Room
+	local envelopeKey = tostring(sourceRoom or "") .. ":" .. tostring(type(envelope) == "table" and envelope.id or "")
 	if
 		type(envelope) ~= "table"
 		or envelope.event ~= "message"
@@ -9075,7 +9121,7 @@ function Backend:HandleEnvelope(envelope)
 		or #envelope.id > 128
 		or type(envelope.message) ~= "string"
 		or #envelope.message > 8192
-		or room.ids[envelope.id]
+		or room.ids[envelopeKey]
 	then
 		return
 	end
@@ -9086,7 +9132,7 @@ function Backend:HandleEnvelope(envelope)
 	if not timestamp or timestamp < now - 600 or timestamp > now + 60 then
 		return
 	end
-	room.ids[envelope.id], room.cursor = now, envelope.id
+	room.ids[envelopeKey] = now
 	local ok, message = pcall(Http.JSONDecode, Http, envelope.message)
 	if not ok or type(message) ~= "table" then
 		return
@@ -9189,55 +9235,90 @@ function Backend:ExpireRoom(room)
 	end
 end
 
-function Backend:PollRoom()
-	local room, config = App.Room, App.Config
-	if config.nobackend or config.room == "" or not pollDue(room) then
+-- Poll each room independently so a long-poll on one room cannot delay the other.
+function Backend:PollRoomFeed(roomKey, room, feed)
+	if feed.inFlight or os.clock() < (feed.nextPoll or 0) then
 		return
 	end
-	local requestedRoom, requestedRelay = config.room, config.relay
-	local topic = Logic.topic(requestedRoom)
-	if room.topic ~= topic then
-		room.topic, room.cursor, room.events, room.ids, room.peers, room.visited = topic, nil, {}, {}, {}, {}
-		room.skipped = {}
+	local requestedRelay = App.Config.relay
+	local topic = Logic.topic(roomKey)
+	if feed.topic ~= topic then
+		feed.topic, feed.cursor, feed.failures, feed.shortPollUntil = topic, nil, 0, nil
 	end
-	room.nextPoll = os.clock() + 3
-	local longPoll = os.clock() >= (room.shortPollUntil or 0)
-	local path = "/" .. topic .. "/json?poll=1&since=" .. Http:UrlEncode(room.cursor or "5m")
-	local response = self:Request(path .. (longPoll and "&wait=25" or ""), nil, longPoll and 28 or 6)
-	if
-		not App:OwnsClient()
-		or App.Room ~= room
-		or App.Config.room ~= requestedRoom
-		or App.Config.relay ~= requestedRelay
-	then
-		return
-	end
-	if not response or response.StatusCode ~= 200 then
-		if longPoll and (not response or response.StatusCode == 400 or response.StatusCode == 422) then
-			room.shortPollUntil = os.clock() + 60
-			room.nextPoll = os.clock() + 1
+	local longPoll = os.clock() >= (feed.shortPollUntil or 0)
+	local path = "/" .. topic .. "/json?poll=1&since=" .. Http:UrlEncode(feed.cursor or "5m")
+	feed.nextPoll = os.clock() + 3
+	feed.inFlight = true
+	task.spawn(function()
+		local response = self:Request(path .. (longPoll and "&wait=25" or ""), nil, longPoll and 28 or 6)
+		if not App:OwnsClient() or App.Room ~= room or App.Config.relay ~= requestedRelay or App.Config.nobackend then
+			feed.inFlight = false
 			return
 		end
-		room.failures += 1
-		room.nextPoll = os.clock() + math.min(60, 3 * 2 ^ math.min(room.failures, 5))
+		if not response or response.StatusCode ~= 200 then
+			if longPoll and (not response or response.StatusCode == 400 or response.StatusCode == 422) then
+				feed.shortPollUntil = os.clock() + 60
+				feed.nextPoll = os.clock() + 1
+			else
+				feed.failures = (feed.failures or 0) + 1
+				feed.nextPoll = os.clock() + math.min(60, 3 * 2 ^ math.min(feed.failures, 5))
+			end
+			feed.inFlight = false
+			return
+		end
+		feed.failures = 0
+		for key, value in pairs(type(response.Headers) == "table" and response.Headers or {}) do
+			if type(key) == "string" and key:lower() == "x-bubblehop-long-poll" and value == "1" then
+				feed.nextPoll = os.clock() + 0.25
+				break
+			end
+		end
+		local lines = 0
+		for line in response.Body:gmatch("[^\r\n]+") do
+			lines += 1
+			if lines > 256 then
+				break
+			end
+			local ok, envelope = pcall(Http.JSONDecode, Http, line)
+			if ok then
+				if type(envelope) == "table" and type(envelope.id) == "string" then
+					feed.cursor = envelope.id
+				end
+				self:HandleEnvelope(envelope, roomKey)
+			end
+		end
+		self:ExpireRoom(room)
+		feed.inFlight = false
+	end)
+end
+
+function Backend:PollRoom()
+	local room, config = App.Room, App.Config
+	if config.nobackend or config.room == "" then
 		return
 	end
-	room.failures = 0
-	for key, value in pairs(type(response.Headers) == "table" and response.Headers or {}) do
-		if type(key) == "string" and key:lower() == "x-bubblehop-long-poll" and value == "1" then
-			room.nextPoll = os.clock() + 0.25
-			break
+	room.feeds = room.feeds or {}
+	local keys, included = {}, {}
+	local function add(roomKey)
+		if type(roomKey) == "string" and #roomKey > 0 and not included[roomKey] then
+			included[roomKey] = true
+			keys[#keys + 1] = roomKey
 		end
 	end
-	local lines = 0
-	for line in response.Body:gmatch("[^\r\n]+") do
-		lines += 1
-		if lines > 256 then
-			break
+	add(MASTER_KEY)
+	add(App:RegularRoomKey())
+	add(config.room)
+	for _, roomKey in ipairs(keys) do
+		local feed = room.feeds[roomKey]
+		if not feed then
+			feed = { nextPoll = 0, failures = 0 }
+			room.feeds[roomKey] = feed
 		end
-		local ok, envelope = pcall(Http.JSONDecode, Http, line)
-		if ok then
-			self:HandleEnvelope(envelope)
+		self:PollRoomFeed(roomKey, room, feed)
+	end
+	for roomKey, feed in pairs(room.feeds) do
+		if not included[roomKey] and not feed.inFlight then
+			room.feeds[roomKey] = nil
 		end
 	end
 	self:ExpireRoom(room)
