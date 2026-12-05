@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.49-cannon-monitor-queue"
+getgenv()._bhMainRelease = "2.15.50-priority-selection"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -809,50 +809,66 @@ function Logic.noteVicOdds(odds, level, gifted, killed)
 	return odds
 end
 
--- Which of two reports of the same kind priority to take. Sprouts: rarity, then the emptier server (R12: other
--- players collect the same drops). Vicious: level, or with enough of this account's own outcomes (odds), expected
--- Stingers = level x kill chance (R6). Then the fresher report.
+-- One comparator shared by actual report selection and the queue monitor.
+-- Order: star override, cross-category numeric priority, per-target priority (Vicious level / sprout rarity),
+-- then freshness and stable tie-breakers. This prevents a newer low-level report from hiding an older,
+-- still-valid high-level report merely because it falls outside REPORT_FRESH_GAP.
 function Logic.eventBefore(a, b, odds, config)
 	if not b then
 		return true
 	end
-	local left, right
-	if a.kind == "spr" then
-		left, right = Logic.targetPriority(config, "spr", a), Logic.targetPriority(config, "spr", b)
-		if left ~= right then
-			return left > right
-		end
-		left, right = Logic.SproutRank[a.rarity] or 0, Logic.SproutRank[b.rarity] or 0
-		if left == right and a.players and b.players and a.players ~= b.players then
-			return a.players < b.players
-		end
-	else
-		left, right = a.lvl or 0, b.lvl or 0
-		if a.kind == "vic" and b.kind == "vic" then
-			local levelA = Logic.vicLevelPriority(config, a.lvl)
-			local levelB = Logic.vicLevelPriority(config, b.lvl)
+	local starA = Logic.isStarPriorityTarget(config, a.kind, a)
+	local starB = Logic.isStarPriorityTarget(config, b.kind, b)
+	if starA ~= starB then
+		return starA
+	end
+
+	local priorityA = Logic.targetPriority(config, a.kind, a)
+	local priorityB = Logic.targetPriority(config, b.kind, b)
+	if priorityA ~= priorityB then
+		return priorityA > priorityB
+	end
+
+	if a.kind == b.kind then
+		if a.kind == "vic" then
+			local levelPriorityA = Logic.vicLevelPriority(config, a.lvl)
+			local levelPriorityB = Logic.vicLevelPriority(config, b.lvl)
+			if levelPriorityA ~= levelPriorityB then
+				return levelPriorityA > levelPriorityB
+			end
+			local levelA, levelB = tonumber(a.lvl) or 0, tonumber(b.lvl) or 0
 			if levelA ~= levelB then
 				return levelA > levelB
 			end
-			if (tonumber(a.lvl) or 0) ~= (tonumber(b.lvl) or 0) then
-				return (tonumber(a.lvl) or 0) > (tonumber(b.lvl) or 0)
+			local chanceA = Logic.vicKillChance(odds, levelA, a.gifted)
+			local chanceB = Logic.vicKillChance(odds, levelB, b.gifted)
+			if chanceA and chanceB and chanceA ~= chanceB then
+				return chanceA > chanceB
 			end
-			local ca, cb = Logic.vicKillChance(odds, a.lvl, a.gifted), Logic.vicKillChance(odds, b.lvl, b.gifted)
-			if ca and cb then
-				left, right = left * ca, right * cb
+		elseif a.kind == "spr" then
+			local rarityA = Logic.SproutRank[a.rarity] or 0
+			local rarityB = Logic.SproutRank[b.rarity] or 0
+			if rarityA ~= rarityB then
+				return rarityA > rarityB
+			end
+			if a.players and b.players and a.players ~= b.players then
+				return a.players < b.players
+			end
+		elseif a.kind == "wnd" then
+			local levelA, levelB = tonumber(a.lvl) or 0, tonumber(b.lvl) or 0
+			if levelA ~= levelB then
+				return levelA > levelB
 			end
 		end
 	end
-	if left ~= right then
-		return left > right
+
+	if (tonumber(a.last) or 0) ~= (tonumber(b.last) or 0) then
+		return (tonumber(a.last) or 0) > (tonumber(b.last) or 0)
 	end
-	if a.last ~= b.last then
-		return a.last > b.last
+	if tostring(a.job or "") ~= tostring(b.job or "") then
+		return tostring(a.job or "") < tostring(b.job or "")
 	end
-	if a.job ~= b.job then
-		return a.job < b.job
-	end
-	return a.field < b.field
+	return tostring(a.field or "") < tostring(b.field or "")
 end
 
 function Logic.lootSkipped(icon)
@@ -1702,7 +1718,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.49-cannon-monitor-queue",
+	Version = "2.15.50-priority-selection",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -7297,9 +7313,23 @@ function App:ApproachViciousField(field, generation, near, interrupt)
 			best, distance = point, d
 		end
 	end
-	return best ~= nil and self:MoveTo(best, generation, function()
+	if not best then
+		if not (interrupt and interrupt()) then
+			self.LastViciousApproachFailure = "no safe approach point in the field"
+			self:Log(("Vicious approach failed at %s: no safe point was available"):format(field.Name))
+		end
+		return false
+	end
+	self.LastPathFailure = nil
+	local arrived = self:MoveTo(best, generation, function()
 		return (interrupt and interrupt()) or not self:SafePosition(best, nil, self:ViciousSpikes())
 	end)
+	if not arrived and not (interrupt and interrupt()) then
+		local reason = tostring(self.LastPathFailure or "path ended before the approach point")
+		self.LastViciousApproachFailure = reason
+		self:Log(("Vicious approach failed at %s: %s"):format(field.Name, reason:sub(1, 180)))
+	end
+	return arrived
 end
 
 function App:ViciousWalkStep(field, generation, monster, enemy, myHumanoid, position, recovering, interrupt)
@@ -9296,8 +9326,8 @@ function Backend:NextEvent()
 		return nil
 	end
 	local room, now = App.Room, os.time()
-	local candidates, priority, newest = {}, 0, -math.huge
 	local zones = workspace:FindFirstChild("FlowerZones")
+	local best
 	for _, event in pairs(room.events) do
 		local skippedAt = room.skipped and room.skipped[event.job]
 		local field = zones and zones:FindFirstChild(event.field)
@@ -9319,34 +9349,8 @@ function Backend:NextEvent()
 			matching = matching and (Logic.sproutAllowed(App.Config, event.rarity)
 				or Logic.isStarPriorityTarget(App.Config, "spr", event))
 		end
-		if matching then
-			local rank = Logic.targetPriority(App.Config, event.kind, event)
-			if rank > priority then
-				table.clear(candidates)
-				priority, newest = rank, event.last
-			end
-			if rank == priority then
-				candidates[#candidates + 1] = event
-				newest = math.max(newest, event.last)
-			end
-		end
-	end
-	-- Anchor the age window once per priority group. A pairwise age gap can
-	-- let an older report win or lose depending on the iteration order.
-	local best
-	for _, event in ipairs(candidates) do
-		if newest - event.last <= Logic.REPORT_FRESH_GAP then
-			local better = not best or event.last > best.last
-			if best and event.last == best.last then
-				if event.kind == best.kind then
-					better = Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds, App.Config)
-				else
-					better = tostring(event.kind) < tostring(best.kind)
-				end
-			end
-			if better then
-				best = event
-			end
+		if matching and (not best or Logic.eventBefore(event, best, App.Stats and App.Stats.vicodds, App.Config)) then
+			best = event
 		end
 	end
 	return best
@@ -9388,6 +9392,7 @@ function Backend:QueueSnapshot()
 				key = key,
 				event = event,
 				priority = Logic.targetPriority(App.Config, event.kind, event),
+				detailPriority = event.kind == "vic" and Logic.vicLevelPriority(App.Config, event.lvl) or nil,
 				star = star,
 				isNext = event == nextEvent,
 				age = math.max(0, now - (tonumber(event.last) or now)),
@@ -9396,23 +9401,13 @@ function Backend:QueueSnapshot()
 		end
 	end
 	table.sort(snapshot, function(a, b)
-		if a.star ~= b.star then
-			return a.star
+		local odds = App.Stats and App.Stats.vicodds
+		if Logic.eventBefore(a.event, b.event, odds, App.Config) then
+			return true
+		elseif Logic.eventBefore(b.event, a.event, odds, App.Config) then
+			return false
 		end
-		if a.priority ~= b.priority then
-			return a.priority > b.priority
-		end
-		if a.event.kind == b.event.kind then
-			if Logic.eventBefore(a.event, b.event, App.Stats and App.Stats.vicodds, App.Config) then
-				return true
-			elseif Logic.eventBefore(b.event, a.event, App.Stats and App.Stats.vicodds, App.Config) then
-				return false
-			end
-		end
-		if a.event.last ~= b.event.last then
-			return a.event.last > b.event.last
-		end
-		return tostring(a.event.kind) < tostring(b.event.kind)
+		return tostring(a.key) < tostring(b.key)
 	end)
 	return snapshot
 end
@@ -13611,6 +13606,9 @@ function UI:RefreshQueueMonitor()
 				label = "Mondo Chick"
 			end
 			local marker = entry.star and "★ STAR" or (entry.isNext and "NEXT" or ("P" .. tostring(entry.priority) .. "/10"))
+			if event.kind == "vic" then
+				marker = marker .. (entry.star and " · L" or " · LVL ") .. tostring(entry.detailPriority or Logic.vicLevelPriority(App.Config, event.lvl)) .. "/10"
+			end
 			local detail = (event.field or "Unknown field") .. " · " .. tostring(event.by or "searcher")
 			lines[#lines + 1] = ("%02d  %s  %s"):format(index, marker, label)
 			lines[#lines + 1] = ("    %s  ·  %ds left"):format(detail, entry.remaining)
