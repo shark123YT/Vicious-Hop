@@ -1,4 +1,4 @@
-getgenv()._bhSearcherRelease = "1.30"
+getgenv()._bhSearcherRelease = "1.27"
 if game.PlaceId ~= 1537690962 then
 	return
 end
@@ -10,9 +10,6 @@ do
 	end
 end
 local Env = getgenv and getgenv() or _G
--- Fixed master key shared with the BubbleHop Main script; do not put it in the launcher.
-local MASTER_KEY = "bhm_d11fc0f22f7e1cdf90d66dffbfed041bcc1c890dc2cead2bd6e89a896bd0ab57"
-Env.master_key = MASTER_KEY
 local Players = game:GetService("Players")
 local Http = game:GetService("HttpService")
 local Teleport = game:GetService("TeleportService")
@@ -59,7 +56,7 @@ local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_tele
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
 local URL = "https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/Searcher.lua"
-local VERSION = "1.30"
+local VERSION = "1.27"
 local SOURCE = "BubbleHop/searcher_source.lua"
 local PREFIX = "BubbleHop/searcher-" .. Player.UserId
 local FINDING_TTL = 240
@@ -564,8 +561,7 @@ function Searcher:Update()
 	if type(chunk) ~= "function" or not pcall(writefile, SOURCE, source) then
 		return false
 	end
-	Env.room_key, Env.webhook = self.RegularRoom, self.Webhook
-	Env.use_master_key = self.UseMasterKey
+	Env.room_key, Env.webhook = self.Room, self.Webhook
 	task.spawn(chunk)
 	return true
 end
@@ -953,7 +949,7 @@ function Searcher:CacheBoot()
 		return false
 	end
 	local bootstrap =
-		'local w=os.clock() while not game:IsLoaded() and os.clock()-w<60 do task.wait(0.5) end local h=game:GetService("HttpService") local p=game:GetService("Players").LocalPlayer while not p do task.wait() p=game:GetService("Players").LocalPlayer end local c=h:JSONDecode(readfile("BubbleHop/searcher-"..p.UserId..".json")) getgenv().room_key=c.regular_room_key or c.room_key getgenv().use_master_key=c.use_master_key==true getgenv().webhook=c.webhook local e=getgenv() e._bhSearcherBootJob=game.JobId local ok,err=pcall(function() assert(loadstring(readfile("BubbleHop/searcher_source.lua")))() end) if not ok and isfile and isfile("BubbleHop/searcher_source.prev.lua") then warn("[BubbleHop Searcher] new build did not start; running the previous one "..tostring(err)) ok,err=pcall(function() assert(loadstring(readfile("BubbleHop/searcher_source.prev.lua")))() end) end e._bhSearcherBootJob=nil if not ok then error(err) end'
+		'local w=os.clock() while not game:IsLoaded() and os.clock()-w<60 do task.wait(0.5) end local h=game:GetService("HttpService") local p=game:GetService("Players").LocalPlayer while not p do task.wait() p=game:GetService("Players").LocalPlayer end local c=h:JSONDecode(readfile("BubbleHop/searcher-"..p.UserId..".json")) getgenv().room_key=c.room_key getgenv().webhook=c.webhook local e=getgenv() e._bhSearcherBootJob=game.JobId local ok,err=pcall(function() assert(loadstring(readfile("BubbleHop/searcher_source.lua")))() end) if not ok and isfile and isfile("BubbleHop/searcher_source.prev.lua") then warn("[BubbleHop Searcher] new build did not start; running the previous one "..tostring(err)) ok,err=pcall(function() assert(loadstring(readfile("BubbleHop/searcher_source.prev.lua")))() end) end e._bhSearcherBootJob=nil if not ok then error(err) end'
 	local saved = pcall(function()
 		if source ~= cached then
 			self:KeepPrevious(cached, source)
@@ -1521,17 +1517,10 @@ assert(
 	Request and Queue and writefile and readfile and isfile,
 	"BubbleHop Searcher requires HTTP, files and teleport queue support"
 )
--- The embedded master room is always active in this build. The launcher-provided room_key
--- remains available as the regular key for older scripts/fallback use; no extra launcher flag is needed.
-local regularRoom = Env.room_key or room_key
-if type(regularRoom) == "string" then
-	regularRoom = regularRoom:match("^%s*(.-)%s*$")
-else
-	regularRoom = ""
-end
-local useMasterKey = true
-local room = MASTER_KEY
-assert(#room > 0 and #room <= 128, "Invalid embedded master room key")
+local room = Env.room_key or room_key
+assert(type(room) == "string", "Set room_key before loading the searcher")
+room = room:match("^%s*(.-)%s*$")
+assert(#room > 0 and #room <= 128, "room_key must contain 1 to 128 characters")
 local hook = discordWebhook(Env.webhook or webhook or "")
 assert(hook ~= nil, "Set webhook to a Discord webhook URL or an empty string")
 if makefolder and isfolder and not isfolder("BubbleHop") then
@@ -1544,7 +1533,6 @@ if Env.BubbleHop and type(Env.BubbleHop.Unload) == "function" then
 	Env.BubbleHop:Unload()
 end
 Searcher.Room, Searcher.Webhook = room, hook
-Searcher.RegularRoom, Searcher.UseMasterKey = regularRoom, useMasterKey
 Env.BubbleHopSearcher = Searcher
 Searcher.Fields = workspace:WaitForChild("FlowerZones", 20)
 assert(Searcher.Fields, "Flower zones have not loaded")
@@ -1576,7 +1564,7 @@ Searcher.Seen[game.JobId] = os.time()
 Searcher:LoadPending()
 assert(
 	Searcher:Save(PREFIX .. ".session.json", Searcher.Session)
-		and Searcher:Save(PREFIX .. ".json", { room_key = room, regular_room_key = regularRoom, use_master_key = useMasterKey, webhook = hook, reportScope = Searcher.Session.reportScope }),
+		and Searcher:Save(PREFIX .. ".json", { room_key = room, webhook = hook, reportScope = Searcher.Session.reportScope }),
 	"Could not save searcher settings"
 )
 assert(Searcher:CacheBoot(), "Could not cache the full searcher script for hopping")
