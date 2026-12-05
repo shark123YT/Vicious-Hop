@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.47-red-cannon-approach"
+getgenv()._bhMainRelease = "2.15.49-cannon-monitor-queue"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -711,9 +711,9 @@ Logic.SproutRank = {
 	Festive = 8,
 }
 
--- Searcher reports stay eligible for at most 90 seconds (1.5 minutes). Numeric priorities queue
+-- Numeric reports remain queued until the configurable expiry. Numeric priorities queue
 -- while the current target finishes; starred reports may pre-empt the current target immediately.
-Logic.REPORT_TTL = 90
+Logic.DEFAULT_REPORT_TTL = 90
 -- Within the selected priority group, prefer reports close to its newest report.
 Logic.REPORT_FRESH_GAP = 30
 
@@ -1239,6 +1239,9 @@ local Defaults = {
 	hopwindy = false,
 	-- Sprouts are a fallback while Vicious is the selected hunt, unless explicitly disabled.
 	sproutfallback = true,
+	queueExpirySeconds = 90, -- queued target reports expire after this many seconds
+	monitorLogOpen = false, -- keep the live log open across server hops/reloads until explicitly closed
+	monitorQueueOpen = false, -- keep the target queue open across server hops/reloads until explicitly closed
 	-- All hunt priorities use one shared 0..10 scale (Mondo > Vicious > Sprout > Windy by default).
 	priorityScale = 2,
 	prioritymon = 10,
@@ -1417,6 +1420,7 @@ local PerformanceOptions = {
 }
 
 local Ranges = {
+	queueExpirySeconds = { 30, 300 },
 	blessingminutes = { 1, 59 },
 	prioritymon = { 0, 10 },
 	priorityvic = { 0, 10 },
@@ -1698,7 +1702,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.48-live-monitors",
+	Version = "2.15.49-cannon-monitor-queue",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -1733,6 +1737,10 @@ local App = {
 	HttpWorkers = {},
 }
 App.ReleaseURL = CANONICAL_SOURCE_URL
+
+function App:ReportTTL()
+	return Logic.number(self.Config and self.Config.queueExpirySeconds, Logic.DEFAULT_REPORT_TTL, 30, 300)
+end
 
 -- Atlas 1.2 walking graph, compacted. Each row is one node: an optional "+gap" to its ID (default +1),
 -- its X, Y, Z offset from the previous node, then links as ID offsets. A bare offset is a two-way walk,
@@ -5490,7 +5498,7 @@ function App:UseToy(name, alive, frame)
 	local platform = toy and toy:FindFirstChild("Platform")
 	local module = self:ToyModule()
 	local _, humanoid, root = self:Character()
-	if not platform or not module or not root then
+	if not platform or not module or not root or not humanoid then
 		return false
 	end
 
@@ -5499,15 +5507,30 @@ function App:UseToy(name, alive, frame)
 	end
 
 	if name == "Red Cannon" and not inActivationRange() then
-		-- Aim for several reachable points on the outside of the platform rather than walking
-		-- straight into its centre. Each point is still within the cannon's 8-stud activation range.
+		-- Try the platform centre first, then eight nearby positions. The previous cardinal-only
+		-- approach could repeatedly choose a side blocked by the cannon housing or nearby wall.
+		-- Points are expressed in platform-local space so rotated platforms are handled correctly.
 		local pathService = Services.PathfindingService
-		local approachRadius = math.clamp(math.min(platform.Size.X, platform.Size.Z) * 0.5 + 1, 3, 5.5)
-		local yOffset = math.max(2.5, humanoid.HipHeight + platform.Size.Y * 0.5 + 0.5)
+		local yOffset = platform.Size.Y * 0.5 + humanoid.HipHeight + root.Size.Y * 0.5 + 0.15
+		local approachRadius = math.clamp(math.min(platform.Size.X, platform.Size.Z) * 0.45, 2.25, 4.25)
+		local offsets = {
+			Vector3.zero,
+			Vector3.new(approachRadius, 0, 0),
+			Vector3.new(-approachRadius, 0, 0),
+			Vector3.new(0, 0, approachRadius),
+			Vector3.new(0, 0, -approachRadius),
+			Vector3.new(approachRadius * 0.707, 0, approachRadius * 0.707),
+			Vector3.new(-approachRadius * 0.707, 0, approachRadius * 0.707),
+			Vector3.new(approachRadius * 0.707, 0, -approachRadius * 0.707),
+			Vector3.new(-approachRadius * 0.707, 0, -approachRadius * 0.707),
+		}
 		local candidates = {}
-		for _, angle in ipairs({ 0, math.pi / 2, math.pi, math.pi * 1.5 }) do
-			local point = platform.Position + Vector3.new(math.cos(angle) * approachRadius, yOffset, math.sin(angle) * approachRadius)
-			candidates[#candidates + 1] = { point = point, distance = (root.Position - point).Magnitude }
+		for _, offset in ipairs(offsets) do
+			local point = platform.CFrame:PointToWorldSpace(offset + Vector3.new(0, yOffset, 0))
+			local distance = (root.Position - point).Magnitude
+			if (point - platform.Position).Magnitude <= 7.5 then
+				candidates[#candidates + 1] = { point = point, distance = distance }
+			end
 		end
 		table.sort(candidates, function(a, b)
 			return a.distance < b.distance
@@ -5515,8 +5538,9 @@ function App:UseToy(name, alive, frame)
 
 		local started = os.clock()
 		local approached = false
+		self:Log("Red Cannon: calculating a reachable platform approach")
 		for candidateIndex, candidate in ipairs(candidates) do
-			if candidateIndex > 4 or not alive() or os.clock() - started > 28 then
+			if candidateIndex > 9 or not alive() or os.clock() - started > 32 then
 				break
 			end
 			local path = pathService:CreatePath({
@@ -5524,16 +5548,15 @@ function App:UseToy(name, alive, frame)
 				AgentHeight = 5,
 				AgentCanJump = true,
 				AgentCanClimb = true,
-				WaypointSpacing = 4,
+				WaypointSpacing = 3,
 			})
-			local computed = pcall(function()
+			local computed, computeError = pcall(function()
 				path:ComputeAsync(root.Position, candidate.point)
 			end)
 			if computed and path.Status == Enum.PathStatus.Success then
 				local waypoints = path:GetWaypoints()
 				local blockedAt, currentIndex = nil, 1
 				local blockedConnection = path.Blocked:Connect(function(waypointIndex)
-					-- Ignore obstacles behind the player; only a block ahead invalidates this attempt.
 					if waypointIndex >= currentIndex then
 						blockedAt = math.min(blockedAt or waypointIndex, waypointIndex)
 					end
@@ -5545,7 +5568,7 @@ function App:UseToy(name, alive, frame)
 						routeOK = false
 						break
 					end
-					local waypointRadius = waypointIndex == #waypoints and 3.5 or 3
+					local waypointRadius = waypointIndex == #waypoints and 2.75 or 3
 					local distance = (root.Position - waypoint.Position).Magnitude
 					if distance > waypointRadius then
 						if waypoint.Action == Enum.PathWaypointAction.Jump and humanoid.FloorMaterial ~= Enum.Material.Air then
@@ -5556,8 +5579,8 @@ function App:UseToy(name, alive, frame)
 						humanoid:MoveTo(waypoint.Position)
 						local speed = math.max(8, humanoid.WalkSpeed)
 						local waypointStarted = os.clock()
-						local deadline = waypointStarted + math.clamp(distance / speed * 2.5 + 7, 9, 20)
-						local refreshAt = waypointStarted + 6.5
+						local deadline = waypointStarted + math.clamp(distance / speed * 2.5 + 8, 10, 24)
+						local refreshAt = waypointStarted + 4
 						local bestDistance, lastProgressAt = distance, waypointStarted
 						while alive()
 							and (root.Position - waypoint.Position).Magnitude > waypointRadius
@@ -5567,12 +5590,12 @@ function App:UseToy(name, alive, frame)
 							local now = os.clock()
 							if now >= refreshAt then
 								humanoid:MoveTo(waypoint.Position)
-								refreshAt = now + 6.5
+								refreshAt = now + 4
 							end
 							local currentDistance = (root.Position - waypoint.Position).Magnitude
 							if currentDistance < bestDistance - 0.2 then
 								bestDistance, lastProgressAt = currentDistance, now
-							elseif now - lastProgressAt >= 5 then
+							elseif now - lastProgressAt >= 7 then
 								routeOK = false
 								break
 							end
@@ -5590,8 +5613,11 @@ function App:UseToy(name, alive, frame)
 				blockedConnection:Disconnect()
 				if routeOK and alive() and inActivationRange() then
 					approached = true
+					self:Log("Red Cannon: reached activation range")
 					break
 				end
+			else
+				self:Log("Red Cannon: path computation failed" .. (computeError and (" - " .. tostring(computeError)) or ""))
 			end
 			if not approached and alive() then
 				humanoid:MoveTo(root.Position)
@@ -5601,11 +5627,11 @@ function App:UseToy(name, alive, frame)
 		if not approached and not inActivationRange() then
 			humanoid:MoveTo(root.Position)
 			humanoid:Move(Vector3.zero, false)
+			self:Log("Red Cannon: no reachable approach point; returning route failure")
 			return false
 		end
 	elseif not inActivationRange() then
-		-- Keep the existing lightweight approach for the other toys; the Red Cannon alone
-		-- uses the full path because it is the one involved in the Mountain Top route oscillation.
+		-- Existing approach for all non-Red-Cannon toys.
 		local target, started, previous, stalled = platform.Position, os.clock(), root.Position, 0
 		while not inActivationRange() do
 			if not alive() or os.clock() - started > 6 then
@@ -5627,13 +5653,83 @@ function App:UseToy(name, alive, frame)
 		end
 	end
 
+	-- Stand still and become grounded before pressing the toy. ButtonEffect can return nil on
+	-- success; only an explicit false or a thrown error is treated as an immediate rejection.
 	humanoid:MoveTo(root.Position)
 	humanoid:Move(Vector3.zero, false)
-	local ok, _, color = pcall(module.ButtonText, Player, toy)
-	if not ok or color == "Red" or not pcall(module.ButtonEffect, Player, toy) then
+	local groundedDeadline = os.clock() + 1.5
+	while alive() and humanoid.FloorMaterial == Enum.Material.Air and os.clock() < groundedDeadline do
+		frame:Wait()
+	end
+	if not alive() then
 		return false
 	end
-	local limit = os.clock() + (name == "Red Cannon" and 0.1 or 1)
+	if name == "Red Cannon" and humanoid.FloorMaterial == Enum.Material.Air then
+		self:Log("Red Cannon: character was not grounded on the platform; retrying route")
+		return false
+	end
+	local ok, _, color = pcall(module.ButtonText, Player, toy)
+	if not ok or color == "Red" then
+		if name == "Red Cannon" then
+			self:Log("Red Cannon: button is not ready")
+		end
+		return false
+	end
+
+	local launchOrigin = name == "Red Cannon" and root.Position or nil	
+	local effectOK, effectResult = pcall(module.ButtonEffect, Player, toy)
+	if not effectOK or effectResult == false then
+		if name == "Red Cannon" then
+			self:Log("Red Cannon: game rejected ButtonEffect")
+		end
+		return false
+	end
+
+	if name == "Red Cannon" then
+		-- Do not report the shortcut as successful merely because ButtonEffect did not throw.
+		-- Confirm the game actually launched the character before the route planner proceeds.
+		local launchDeadline = os.clock() + 2.5
+		local launched = false
+		while alive() and os.clock() < launchDeadline do
+			local rise = root.Position.Y - launchOrigin.Y
+			local velocity = root.AssemblyLinearVelocity
+			local state = humanoid:GetState()
+			if rise >= 2.25 or velocity.Y >= 18
+				or ((state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping) and rise >= 1.25)
+			then
+				launched = true
+				break
+			end
+			frame:Wait()
+		end
+		if not launched and alive() then
+			-- One guarded retry is safe only while the cannon's own UI still reports it ready.
+			local retryOK, _, retryColor = pcall(module.ButtonText, Player, toy)
+			if retryOK and retryColor ~= "Red" and inActivationRange() then
+				pcall(module.ButtonEffect, Player, toy)
+				local retryDeadline = os.clock() + 1.75
+				while alive() and os.clock() < retryDeadline do
+					local rise = root.Position.Y - launchOrigin.Y
+					local velocity = root.AssemblyLinearVelocity
+					local state = humanoid:GetState()
+					if rise >= 2.25 or velocity.Y >= 18
+						or ((state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping) and rise >= 1.25)
+					then
+						launched = true
+						break
+					end
+					frame:Wait()
+				end
+			end
+		end
+		if not launched then
+			self:Log("Red Cannon: activation did not produce a launch; rejecting shortcut")
+			return false
+		end
+		self:Log("Red Cannon: launch confirmed")
+	end
+
+	local limit = os.clock() + (name == "Red Cannon" and 0.2 or 1)
 	while os.clock() < limit do
 		if not alive() then
 			return false
@@ -9009,7 +9105,7 @@ function Backend:HandleEnvelope(envelope)
 			end
 		elseif message.t == "vic" or message.t == "spr" or message.t == "wnd" or message.t == "mon" then
 			local age = math.max(0, now - timestamp)
-			if age < Logic.REPORT_TTL then
+			if age < App:ReportTTL() then
 				room.events[message.job .. ":" .. message.t .. ":" .. (type(message.field) == "string" and message.field:sub(
 					1,
 					80
@@ -9057,7 +9153,7 @@ end
 function Backend:ExpireRoom(room)
 	local now = os.time()
 	for job, event in pairs(room.events) do
-		if now - event.last >= Logic.REPORT_TTL then
+		if now - event.last >= App:ReportTTL() then
 			room.events[job] = nil
 			self:CountReport("expired")
 		end
@@ -9188,7 +9284,7 @@ function Backend:SearchersActive()
 	-- A report from another account in the last 2 minutes also proves searchers are working, even if
 	-- their "here" check-ins were missed.
 	for _, event in pairs(App.Room.events) do
-		if event.by ~= Player.Name and now - (tonumber(event.last) or 0) < Logic.REPORT_TTL then
+		if event.by ~= Player.Name and now - (tonumber(event.last) or 0) < App:ReportTTL() then
 			return true
 		end
 	end
@@ -9207,7 +9303,7 @@ function Backend:NextEvent()
 		local field = zones and zones:FindFirstChild(event.field)
 		local matching = Logic.modeEnabled(App.Config, event.kind)
 			and event.job ~= App.Job
-			and now - event.last < Logic.REPORT_TTL
+			and now - event.last < App:ReportTTL()
 			and (not skippedAt or now - skippedAt >= 240)
 			-- Hopping to a find in a field we are not allowed into yet would only waste the trip.
 			and (not field or App:FieldAllowed(field, event.kind == "spr" and App.Config.fieldsoff or nil))
@@ -9271,7 +9367,7 @@ function Backend:QueueSnapshot()
 		local field = zones and zones:FindFirstChild(event.field)
 		local matching = Logic.modeEnabled(App.Config, event.kind)
 			and event.job ~= App.Job
-			and now - event.last < Logic.REPORT_TTL
+			and now - event.last < App:ReportTTL()
 			and (not skippedAt or now - skippedAt >= 240)
 			and (not field or App:FieldAllowed(field, event.kind == "spr" and App.Config.fieldsoff or nil))
 		if event.kind == "mon" then
@@ -9295,7 +9391,7 @@ function Backend:QueueSnapshot()
 				star = star,
 				isNext = event == nextEvent,
 				age = math.max(0, now - (tonumber(event.last) or now)),
-				remaining = math.max(0, Logic.REPORT_TTL - math.max(0, now - (tonumber(event.last) or now))),
+				remaining = math.max(0, App:ReportTTL() - math.max(0, now - (tonumber(event.last) or now))),
 			}
 		end
 	end
@@ -13393,6 +13489,8 @@ function UI:BuildMonitorPanel(kind, title, offsetY)
 	self.MonitorWindows[kind] = { Frame = panel, Scale = scale, Scroll = scroll, Text = text, OffsetY = offsetY or 0 }
 	self:On(close, function()
 		panel.Visible = false
+		local key = kind == "log" and "monitorLogOpen" or "monitorQueueOpen"
+		App:SetOption(key, false)
 		self:RefreshMonitorButtonLabels()
 		self:LayoutMonitorWindows()
 	end)
@@ -13439,7 +13537,12 @@ function UI:ToggleMonitorWindow(kind)
 	if not item then
 		return
 	end
-	item.Frame.Visible = not item.Frame.Visible
+	local visible = not item.Frame.Visible
+	local key = kind == "log" and "monitorLogOpen" or "monitorQueueOpen"
+	if not App:SetOption(key, visible) then
+		return
+	end
+	item.Frame.Visible = visible
 	self:LayoutMonitorWindows()
 	self:RefreshMonitorButtonLabels()
 	if item.Frame.Visible then
@@ -13491,7 +13594,7 @@ function UI:RefreshQueueMonitor()
 	end
 	local snapshot = Backend:QueueSnapshot()
 	lines[#lines + 1] = ""
-	lines[#lines + 1] = ("PENDING REPORTS  %d  ·  expiry %ds"):format(#snapshot, Logic.REPORT_TTL)
+	lines[#lines + 1] = ("PENDING REPORTS  %d  ·  expiry %ds"):format(#snapshot, App:ReportTTL())
 	if #snapshot == 0 then
 		lines[#lines + 1] = "No eligible reports in the current room."
 	else
@@ -13527,8 +13630,17 @@ function UI:BuildMonitorWindows()
 	self.MonitorWindows = {}
 	self:BuildMonitorPanel("queue", "TARGET QUEUE", 0)
 	self:BuildMonitorPanel("log", "LIVE ACTIVITY LOG", 1)
+	-- Restore the user's monitor visibility settings after a server hop or script reload.
+	self.MonitorWindows.queue.Frame.Visible = App.Config.monitorQueueOpen == true
+	self.MonitorWindows.log.Frame.Visible = App.Config.monitorLogOpen == true
 	self:LayoutMonitorWindows()
 	self:RefreshMonitorButtonLabels()
+	if self.MonitorWindows.queue.Frame.Visible then
+		self:RefreshQueueMonitor()
+	end
+	if self.MonitorWindows.log.Frame.Visible then
+		self:RefreshLogMonitor()
+	end
 	if not self.MonitorRefreshStarted then
 		self.MonitorRefreshStarted = true
 		task.spawn(function()
@@ -13692,6 +13804,10 @@ function UI:BuildPrioritiesPage()
 	for _, rarity in ipairs({ "Basic", "Rare", "Moon", "Gummy", "Epic", "Legendary", "Supreme", "Festive", "Unknown" }) do
 		self:PrioritySlider(sprouts, rarity, "priorityspr" .. rarity, "starSprout" .. rarity, 0, 10, 1, "")
 	end
+
+	local queueSettings = self:Card(page, "Queue settings")
+	self:Text(queueSettings, "How long alt reports remain eligible before they expire. Changing this also updates the remaining-time display in the live queue window.", T.Muted)
+	self:Slider(queueSettings, "Report expiry", "queueExpirySeconds", "", 30, 300, 15, " s")
 
 	local nectar = self:Card(page, "Planter nectar order")
 	self:Text(nectar, "Separate from hunt priorities: higher values choose that nectar's planter first when deciding what to plant. Presets set these automatically; changing a slider switches the preset to Custom.", T.Muted)
