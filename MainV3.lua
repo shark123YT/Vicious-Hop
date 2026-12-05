@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.57-legacy-cannon-walk-dual-room"
+getgenv()._bhMainRelease = "2.15.53-legacy-cannon-walk"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -83,8 +83,6 @@ local QueueTeleport = queue_on_teleport
 	or (syn and syn.queue_on_teleport)
 	or (fluxus and fluxus.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
-local MASTER_KEY = "bhm_d11fc0f22f7e1cdf90d66dffbfed041bcc1c890dc2cead2bd6e89a896bd0ab57"
-Environment.master_key = MASTER_KEY
 local SOURCE_MARKER = "BUBBLEHOP_READABLE_BUILD_2"
 local CANONICAL_SOURCE_URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/MainV3.lua"
 
@@ -1720,7 +1718,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.56-legacy-cannon-walk-masterkey-default",
+	Version = "2.15.53-legacy-cannon-walk",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -4418,7 +4416,7 @@ end
 
 function App:DiagnosticText(value)
 	local config = self.Config or {}
-	return safeDiagnostic(value, CLIENT_KEY, MASTER_KEY, self.PersonalRoom, self.Backend and self.Backend.Code, config.hook, config.room)
+	return safeDiagnostic(value, CLIENT_KEY, self.PersonalRoom, self.Backend and self.Backend.Code, config.hook, config.room)
 end
 
 function App:Log(text)
@@ -4606,7 +4604,7 @@ function App:Load()
 	self.Stats.matchmade = nil
 	self.SeenServers[self.Job] = os.time()
 	self.RoomOverride = self:SavedRoomOverride()
-	self.Config.room = self.RoomOverride or MASTER_KEY
+	self.Config.room = self.RoomOverride or self:PersonalRoomKey()
 	self.ActiveClock = os.clock()
 	self.Stats.on = false
 end
@@ -4775,19 +4773,20 @@ function App:SavedRoomOverride()
 end
 
 function App:SetRoomOverride(key)
-	-- No argument means explicitly select this account's generated personal key.
-	if key == nil then
-		key = self:PersonalRoomKey()
-	else
+	if key ~= nil then
 		key = key:match("^%s*(.-)%s*$")
+		if not validRoomKey(key) then
+			return false, "Paste the room key copied from your old Main."
+		end
 	end
-	if not validRoomKey(key) then
-		return false, "Paste the room key copied from your old Main."
+	local personal = self:PersonalRoomKey()
+	if key == personal then
+		key = nil
 	end
-	if not self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key, true) then
+	if not self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key or "", true) then
 		return false, "Could not save your room choice."
 	end
-	self.RoomOverride, self.PendingRoom = key, key
+	self.RoomOverride, self.PendingRoom = key, key or personal
 	self:ApplyPendingRoom()
 	return true
 end
@@ -4827,30 +4826,14 @@ function App:PersonalRoomKey()
 	return saved
 end
 
--- The regular room is the launcher-provided key when available (the same key old Searchers use),
--- otherwise this account's saved generated key. The fixed master room is subscribed separately.
-function App:RegularRoomKey()
-	local supplied = Environment.room_key
-	if validRoomKey(supplied) and supplied ~= MASTER_KEY then
-		return supplied
-	end
-	return self:PersonalRoomKey()
-end
-
 function App:ResetRoomKey()
-	local previousPersonal = self:PersonalRoomKey()
+	self:PersonalRoomKey()
 	local key = "bh_" .. Player.UserId .. "_" .. Http:GenerateGUID(false):gsub("%-", ""):lower():sub(1, 24)
 	if not self:Write(self.Folder .. "/room_" .. Player.UserId .. ".txt", key, true) then
 		return false, "Could not save a new room key"
 	end
 	self.PersonalRoom, self.Stats.personalRoom, self.RoomKeySaved = key, key, true
-	-- Only switch the active room when the personal key was actually selected. Resetting it
-	-- while using the master room must not move this Main out of the master room.
-	if self.RoomOverride == previousPersonal then
-		self.RoomOverride = key
-		self:Write(self.Folder .. "/room_override_" .. Player.UserId .. ".txt", key, true)
-	end
-	if self.Config.room == previousPersonal then
+	if not self.RoomOverride then
 		self.PendingRoom = key
 		self:ApplyPendingRoom()
 	end
@@ -9068,51 +9051,15 @@ function Backend:Request(path, payload, timeout, attempts)
 end
 
 function Backend:Publish(message, timeout)
-	if App.Config.nobackend then
+	if App.Config.room == "" then
 		return false
 	end
-	local destinations, included = {}, {}
-	local function add(roomKey)
-		if type(roomKey) == "string" and #roomKey > 0 and not included[roomKey] then
-			included[roomKey] = true
-			destinations[#destinations + 1] = roomKey
-		end
-	end
-	-- Always mirror room traffic to the owner's fixed master room and regular room.
-	-- The selected room is retained as an extra destination for an explicitly selected legacy room.
-	add(MASTER_KEY)
-	add(App:RegularRoomKey())
-	add(App.Config.room)
-	if #destinations == 0 then
-		return false
-	end
-	local results, pending = {}, #destinations
-	local requestTimeout = timeout or 6
-	for index, roomKey in ipairs(destinations) do
-		task.spawn(function()
-			local response = self:Request("/" .. Logic.topic(roomKey), message, requestTimeout, timeout and 1 or 2)
-			results[index] = response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
-			pending -= 1
-		end)
-	end
-	local deadline = os.clock() + requestTimeout * (timeout and 1 or 2) + 2
-	while pending > 0 and App:OwnsClient() and os.clock() < deadline do
-		task.wait(0.025)
-	end
-	if pending > 0 then
-		return false
-	end
-	for index = 1, #destinations do
-		if results[index] ~= true then
-			return false
-		end
-	end
-	return true
+	local response = self:Request("/" .. Logic.topic(App.Config.room), message, timeout, timeout and 1 or 2)
+	return response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
 end
 
-function Backend:HandleEnvelope(envelope, sourceRoom)
+function Backend:HandleEnvelope(envelope)
 	local room = App.Room
-	local envelopeKey = tostring(sourceRoom or "") .. ":" .. tostring(type(envelope) == "table" and envelope.id or "")
 	if
 		type(envelope) ~= "table"
 		or envelope.event ~= "message"
@@ -9121,7 +9068,7 @@ function Backend:HandleEnvelope(envelope, sourceRoom)
 		or #envelope.id > 128
 		or type(envelope.message) ~= "string"
 		or #envelope.message > 8192
-		or room.ids[envelopeKey]
+		or room.ids[envelope.id]
 	then
 		return
 	end
@@ -9132,7 +9079,7 @@ function Backend:HandleEnvelope(envelope, sourceRoom)
 	if not timestamp or timestamp < now - 600 or timestamp > now + 60 then
 		return
 	end
-	room.ids[envelopeKey] = now
+	room.ids[envelope.id], room.cursor = now, envelope.id
 	local ok, message = pcall(Http.JSONDecode, Http, envelope.message)
 	if not ok or type(message) ~= "table" then
 		return
@@ -9235,90 +9182,55 @@ function Backend:ExpireRoom(room)
 	end
 end
 
--- Poll each room independently so a long-poll on one room cannot delay the other.
-function Backend:PollRoomFeed(roomKey, room, feed)
-	if feed.inFlight or os.clock() < (feed.nextPoll or 0) then
-		return
-	end
-	local requestedRelay = App.Config.relay
-	local topic = Logic.topic(roomKey)
-	if feed.topic ~= topic then
-		feed.topic, feed.cursor, feed.failures, feed.shortPollUntil = topic, nil, 0, nil
-	end
-	local longPoll = os.clock() >= (feed.shortPollUntil or 0)
-	local path = "/" .. topic .. "/json?poll=1&since=" .. Http:UrlEncode(feed.cursor or "5m")
-	feed.nextPoll = os.clock() + 3
-	feed.inFlight = true
-	task.spawn(function()
-		local response = self:Request(path .. (longPoll and "&wait=25" or ""), nil, longPoll and 28 or 6)
-		if not App:OwnsClient() or App.Room ~= room or App.Config.relay ~= requestedRelay or App.Config.nobackend then
-			feed.inFlight = false
-			return
-		end
-		if not response or response.StatusCode ~= 200 then
-			if longPoll and (not response or response.StatusCode == 400 or response.StatusCode == 422) then
-				feed.shortPollUntil = os.clock() + 60
-				feed.nextPoll = os.clock() + 1
-			else
-				feed.failures = (feed.failures or 0) + 1
-				feed.nextPoll = os.clock() + math.min(60, 3 * 2 ^ math.min(feed.failures, 5))
-			end
-			feed.inFlight = false
-			return
-		end
-		feed.failures = 0
-		for key, value in pairs(type(response.Headers) == "table" and response.Headers or {}) do
-			if type(key) == "string" and key:lower() == "x-bubblehop-long-poll" and value == "1" then
-				feed.nextPoll = os.clock() + 0.25
-				break
-			end
-		end
-		local lines = 0
-		for line in response.Body:gmatch("[^\r\n]+") do
-			lines += 1
-			if lines > 256 then
-				break
-			end
-			local ok, envelope = pcall(Http.JSONDecode, Http, line)
-			if ok then
-				if type(envelope) == "table" and type(envelope.id) == "string" then
-					feed.cursor = envelope.id
-				end
-				self:HandleEnvelope(envelope, roomKey)
-			end
-		end
-		self:ExpireRoom(room)
-		feed.inFlight = false
-	end)
-end
-
 function Backend:PollRoom()
 	local room, config = App.Room, App.Config
-	if config.nobackend or config.room == "" then
+	if config.nobackend or config.room == "" or not pollDue(room) then
 		return
 	end
-	room.feeds = room.feeds or {}
-	local keys, included = {}, {}
-	local function add(roomKey)
-		if type(roomKey) == "string" and #roomKey > 0 and not included[roomKey] then
-			included[roomKey] = true
-			keys[#keys + 1] = roomKey
+	local requestedRoom, requestedRelay = config.room, config.relay
+	local topic = Logic.topic(requestedRoom)
+	if room.topic ~= topic then
+		room.topic, room.cursor, room.events, room.ids, room.peers, room.visited = topic, nil, {}, {}, {}, {}
+		room.skipped = {}
+	end
+	room.nextPoll = os.clock() + 3
+	local longPoll = os.clock() >= (room.shortPollUntil or 0)
+	local path = "/" .. topic .. "/json?poll=1&since=" .. Http:UrlEncode(room.cursor or "5m")
+	local response = self:Request(path .. (longPoll and "&wait=25" or ""), nil, longPoll and 28 or 6)
+	if
+		not App:OwnsClient()
+		or App.Room ~= room
+		or App.Config.room ~= requestedRoom
+		or App.Config.relay ~= requestedRelay
+	then
+		return
+	end
+	if not response or response.StatusCode ~= 200 then
+		if longPoll and (not response or response.StatusCode == 400 or response.StatusCode == 422) then
+			room.shortPollUntil = os.clock() + 60
+			room.nextPoll = os.clock() + 1
+			return
+		end
+		room.failures += 1
+		room.nextPoll = os.clock() + math.min(60, 3 * 2 ^ math.min(room.failures, 5))
+		return
+	end
+	room.failures = 0
+	for key, value in pairs(type(response.Headers) == "table" and response.Headers or {}) do
+		if type(key) == "string" and key:lower() == "x-bubblehop-long-poll" and value == "1" then
+			room.nextPoll = os.clock() + 0.25
+			break
 		end
 	end
-	add(MASTER_KEY)
-	add(App:RegularRoomKey())
-	add(config.room)
-	for _, roomKey in ipairs(keys) do
-		local feed = room.feeds[roomKey]
-		if not feed then
-			feed = { nextPoll = 0, failures = 0 }
-			room.feeds[roomKey] = feed
+	local lines = 0
+	for line in response.Body:gmatch("[^\r\n]+") do
+		lines += 1
+		if lines > 256 then
+			break
 		end
-		self:PollRoomFeed(roomKey, room, feed)
-	end
-	for roomKey, feed in pairs(room.feeds) do
-		if not included[roomKey] and not feed.inFlight then
-			room.feeds[roomKey] = nil
+		local ok, envelope = pcall(Http.JSONDecode, Http, line)
+		if ok then
+			self:HandleEnvelope(envelope)
 		end
 	end
 	self:ExpireRoom(room)
@@ -13990,13 +13902,6 @@ function UI:BuildSettingsPage()
 			self:RefreshConfigExport()
 		end },
 	}, 32, 13, 7)
-	self:WideButton(room, "Use fixed master key", "accent", function()
-		local ok, reason = App:SetRoomOverride(MASTER_KEY)
-		local message = App.Config.nobackend and "Master room saved. Turn off No Backend to use it."
-			or App.PendingRoom and "Master room saved. Switching after the current task."
-			or "Using the fixed master room key."
-		self:Feedback(ok and message or reason, ok)
-	end, { Size = UDim2.new(1, 0, 0, 26) })
 	local existingKey = self:Input(room, "Paste the room key from your old Main")
 	self:Buttons(room, {
 		{ "Use existing room key", nil, function()
