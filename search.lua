@@ -92,6 +92,108 @@ local Searcher = {
 	RoomSeen = {},
 }
 
+-- Small, low-overhead status panel. It only refreshes its text once per second.
+function Searcher:CreateStatusGui()
+	local ok, err = pcall(function()
+		local playerGui = Player:WaitForChild("PlayerGui", 15)
+		if not playerGui then
+			return
+		end
+		local old = playerGui:FindFirstChild("BubbleHopSearcherStatus")
+		if old then
+			old:Destroy()
+		end
+
+		local screen = Instance.new("ScreenGui")
+		screen.Name = "BubbleHopSearcherStatus"
+		screen.ResetOnSpawn = false
+		screen.IgnoreGuiInset = false
+		screen.DisplayOrder = 20
+
+		local panel = Instance.new("Frame")
+		panel.Name = "Panel"
+		panel.AnchorPoint = Vector2.new(1, 0)
+		panel.Position = UDim2.new(1, -12, 0, 12)
+		panel.Size = UDim2.fromOffset(252, 78)
+		panel.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+		panel.BackgroundTransparency = 0.12
+		panel.BorderSizePixel = 0
+		panel.Parent = screen
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = panel
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(90, 100, 120)
+		stroke.Transparency = 0.45
+		stroke.Thickness = 1
+		stroke.Parent = panel
+
+		local header = Instance.new("TextLabel")
+		header.Name = "Header"
+		header.BackgroundTransparency = 1
+		header.Position = UDim2.fromOffset(10, 6)
+		header.Size = UDim2.new(1, -20, 0, 17)
+		header.Font = Enum.Font.GothamBold
+		header.Text = "BubbleHop Searcher"
+		header.TextColor3 = Color3.fromRGB(225, 230, 240)
+		header.TextSize = 12
+		header.TextXAlignment = Enum.TextXAlignment.Left
+		header.Parent = panel
+
+		local status = Instance.new("TextLabel")
+		status.Name = "Status"
+		status.BackgroundTransparency = 1
+		status.Position = UDim2.fromOffset(10, 25)
+		status.Size = UDim2.new(1, -20, 0, 28)
+		status.Font = Enum.Font.Gotham
+		status.Text = "Starting"
+		status.TextColor3 = Color3.fromRGB(120, 210, 160)
+		status.TextSize = 12
+		status.TextWrapped = true
+		status.TextXAlignment = Enum.TextXAlignment.Left
+		status.TextYAlignment = Enum.TextYAlignment.Center
+		status.Parent = panel
+
+		local info = Instance.new("TextLabel")
+		info.Name = "Info"
+		info.BackgroundTransparency = 1
+		info.Position = UDim2.fromOffset(10, 56)
+		info.Size = UDim2.new(1, -20, 0, 14)
+		info.Font = Enum.Font.Gotham
+		info.Text = "Connecting..."
+		info.TextColor3 = Color3.fromRGB(155, 165, 180)
+		info.TextSize = 10
+		info.TextXAlignment = Enum.TextXAlignment.Left
+		info.Parent = panel
+
+		self.Gui, self.GuiStatus, self.GuiInfo = screen, status, info
+		screen.Parent = playerGui
+	end)
+	if not ok then
+		warn("[BubbleHop Searcher] Status GUI unavailable: " .. tostring(err))
+	end
+end
+
+function Searcher:RefreshStatusGui()
+	if not self.Gui or not self.Gui.Parent then
+		return
+	end
+	local status = tostring(self.Status or "Starting")
+	local job = game.JobId ~= "" and game.JobId:sub(1, 8) or "joining"
+	local info = ("Server %s  |  Players %d/%d"):format(job, #Players:GetPlayers(), Players.MaxPlayers)
+	if self.Session and type(self.Session.scan) == "table" then
+		info ..= ("  |  Scanned %d"):format(tonumber(self.Session.scan.servers) or 0)
+	end
+	if self.GuiStatus and self.GuiStatus.Text ~= status then
+		self.GuiStatus.Text = status
+	end
+	if self.GuiInfo and self.GuiInfo.Text ~= info then
+		self.GuiInfo.Text = info
+	end
+end
+
 local function discordWebhook(value)
 	if type(value) ~= "string" or #value > 256 then
 		return nil
@@ -410,7 +512,13 @@ function Searcher:ApplyHeartbeat(body)
 				elseif command.a == "hop" then
 					self.ForceHop = true
 				elseif command.a == "rejoin" then
+					if not self.Running then
+						self:RestoreActivity()
+					end
+					self.Running = true
+					self.ForceRejoin = true
 					self.ForceHop = game.JobId
+					self.Status = "Rejoin requested"
 				elseif command.a == "update" then
 					self.UpdateRequested = true
 				end
@@ -1280,7 +1388,7 @@ function Searcher:PickServer()
 	return fallback
 end
 
-function Searcher:Hop(destination, findings, notifiedWhileHolding)
+function Searcher:Hop(destination, findings, notifiedWhileHolding, rejoin)
 	if not self:Active() or not self.Running then
 		return
 	end
@@ -1291,8 +1399,11 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 		self.Running = false
 		return
 	end
+	rejoin = rejoin == true
 	local target, fromBatch = destination, nil
-	if type(destination) ~= "string" then
+	if rejoin then
+		target = game.JobId
+	elseif type(destination) ~= "string" then
 		target, fromBatch = self:PickServer()
 	end
 	if not self:Active() or not self.Running then
@@ -1322,7 +1433,10 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	local function attemptTeleport(jobId)
 		self.TeleportFailed, self.TeleportFailure = false, nil
 		local called, callError = pcall(function()
-			if jobId then
+			if rejoin then
+				-- Rejoin the exact instance this command was issued from.
+				Teleport:TeleportToPlaceInstance(game.PlaceId, game.JobId, Player)
+			elseif jobId then
 				Teleport:TeleportToPlaceInstance(game.PlaceId, jobId, Player)
 			else
 				Teleport:Teleport(game.PlaceId, Player)
@@ -1354,26 +1468,31 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 		self.Session.matchmade = os.time()
 	end
 	self:Save(PREFIX .. ".session.json", self.Session)
-	self.Status = target and "Hopping to selected server" or "Hopping via Roblox matchmaking"
+	self.Status = rejoin and "Rejoining current server" or (target and "Hopping to selected server" or "Hopping via Roblox matchmaking")
 	local ok, failure = attemptTeleport(target)
 
-	-- If a selected server is full, closed, or otherwise rejects the transfer, don't stay there:
-	-- mark it failed and immediately ask Roblox matchmaking for a different public server.
+	-- If rejoining the current instance (or a selected server) fails, fall back to
+	-- Roblox matchmaking so the account is not left sitting in the old server.
 	if not ok and target and self:Active() and self.Running then
-		self:Remember("failed", target, FAILED_LIMIT)
+		if not rejoin then
+			self:Remember("failed", target, FAILED_LIMIT)
+		end
 		self.Session.matchmade = os.time()
 		self:Save(PREFIX .. ".session.json", self.Session)
-		self.Status = "Selected server failed; trying matchmaking: " .. tostring(failure):sub(1, 120)
+		self.Status = (rejoin and "Rejoin failed; trying matchmaking: " or "Selected server failed; trying matchmaking: ")
+			.. tostring(failure):sub(1, 120)
 		task.wait(1.5)
 		if self:Active() and self.Running then
 			local fallbackOK, fallbackFailure = attemptTeleport(nil)
 			if not fallbackOK and self:Active() and self.Running then
-				self.Status = "Matchmaking teleport failed: " .. tostring(fallbackFailure):sub(1, 120)
+				self.Status = (rejoin and "Rejoin fallback failed: " or "Matchmaking teleport failed: ")
+					.. tostring(fallbackFailure):sub(1, 120)
 				task.wait(3)
 			end
 		end
 	elseif not ok and self:Active() and self.Running then
-		self.Status = "Matchmaking teleport failed: " .. tostring(failure):sub(1, 120)
+		self.Status = (rejoin and "Rejoin failed: " or "Matchmaking teleport failed: ")
+			.. tostring(failure):sub(1, 120)
 		task.wait(3)
 	end
 end
@@ -1384,6 +1503,10 @@ function Searcher:Stop()
 		self:Save(PREFIX .. ".session.json", self.Session)
 	end
 	self.Alive, self.Running = false, false
+	if self.Gui then
+		pcall(function() self.Gui:Destroy() end)
+		self.Gui, self.GuiStatus, self.GuiInfo = nil, nil, nil
+	end
 	for key in pairs(self.ScanWatches) do
 		self:WatchScanFolder(key, nil)
 	end
@@ -1491,7 +1614,12 @@ function Searcher:Run()
 			end
 		end
 		local now = os.clock()
-		if not self.Running then
+		if self.Running and self.ForceRejoin then
+			local destination = self.ForceHop or game.JobId
+			self.ForceRejoin, self.ForceHop = nil, nil
+			self:Hop(destination, {}, false, true)
+			started = nil
+		elseif not self.Running then
 			self.Status = "Stopped"
 			started = nil
 		elseif
@@ -1537,9 +1665,10 @@ function Searcher:Run()
 					end
 				end
 				local destination = self.ForceHop
-				self.ForceHop = nil
+				local rejoin = self.ForceRejoin == true
+				self.ForceHop, self.ForceRejoin = nil, nil
 				if self.Running then
-					self:Hop(destination, findings, holding)
+					self:Hop(destination, findings, holding, rejoin)
 				end
 				started = nil
 			end
@@ -1610,6 +1739,13 @@ Searcher.Connections[#Searcher.Connections + 1] = Teleport.TeleportInitFailed:Co
 	end
 end)
 task.spawn(function()
+	Searcher:CreateStatusGui()
+	while Searcher:Active() do
+		pcall(Searcher.RefreshStatusGui, Searcher)
+		task.wait(1)
+	end
+end)
+task.spawn(function()
 	if bounce and Searcher.Running then
 		Searcher.Status = "Back in a server it just scanned. Hopping again"
 		pcall(Searcher.Hop, Searcher, nil, {})
@@ -1617,7 +1753,9 @@ task.spawn(function()
 	while Searcher:Active() do
 		local ok, message = pcall(Searcher.Run, Searcher)
 		if not ok then
-			warn("[BubbleHop Searcher] " .. safeDiagnostic(message, CLIENT_KEY, Searcher.Webhook, Searcher.Room):sub(1, 1000))
+			local diagnostic = safeDiagnostic(message, CLIENT_KEY, Searcher.Webhook, Searcher.Room)
+			Searcher.Status = "Runtime error: " .. diagnostic:sub(1, 120)
+			warn("[BubbleHop Searcher] " .. diagnostic:sub(1, 1000))
 			task.wait(3)
 		end
 	end
