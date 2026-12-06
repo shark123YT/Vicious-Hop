@@ -1,7 +1,4 @@
-getgenv().room_key = "PASTE_MAIN_ROOM_KEY"
-getgenv().webhook = ""
-
-getgenv()._bhSearcherRelease = "1.27"
+getgenv()._bhSearcherRelease = "1.28"
 if game.PlaceId ~= 1537690962 then
 	return
 end
@@ -13,6 +10,10 @@ do
 	end
 end
 local Env = getgenv and getgenv() or _G
+if type(Env.room_key) ~= "string" or Env.room_key == "" or Env.room_key == "PASTE_MAIN_ROOM_KEY" then
+	Env.room_key = "bh_588365383_25d694b5723a498a9a214681"
+end
+Env.webhook = "" -- Keep the previously exposed webhook disabled.
 local Players = game:GetService("Players")
 local Http = game:GetService("HttpService")
 local Teleport = game:GetService("TeleportService")
@@ -58,8 +59,8 @@ local Request = request or http_request or (syn and syn.request)
 local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
-local URL = "https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/Searcher.lua"
-local VERSION = "1.27"
+local URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/search.lua"
+local VERSION = "1.28"
 local SOURCE = "BubbleHop/searcher_source.lua"
 local PREFIX = "BubbleHop/searcher-" .. Player.UserId
 local FINDING_TTL = 240
@@ -548,11 +549,24 @@ function Searcher:SproutPollen(sprout)
 	return label and tonumber((label.Text:gsub("%D", ""))) or nil
 end
 
+local function patchGuiBoot(source)
+	if type(source) ~= "string" then
+		return source
+	end
+	local needle = 'loadstring(readfile("BubbleHop/searcher_boot.lua"))()'
+	local replacement = needle .. '; task.spawn(function() pcall(function() assert(loadstring(readfile("BubbleHop/searcher_gui.lua")))() end) end)'
+	local first, last = source:find(needle, 1, true)
+	if first then
+		return source:sub(1, first - 1) .. replacement .. source:sub(last + 1)
+	end
+	return source
+end
+
 -- Downloads the latest searcher release and runs it in place of this one.
 function Searcher:Update()
 	local response = self:HTTP({ Url = URL .. "?t=" .. os.time(), Method = "GET", Headers = { ["Cache-Control"] = "no-cache" } }, 2)
-	local source = response and response.StatusCode == 200 and response.Body
-	local stamp = 'getgenv()._bhSearcherRelease = "'
+	local source = response and response.StatusCode == 200 and patchGuiBoot(response.Body)
+	local stamp = ('getgenv()._bhSearcherRelease = "%s"'):format(VERSION)
 	if type(source) ~= "string" or #source < 5000 or source:sub(1, #stamp) ~= stamp then
 		return false
 	end
@@ -912,6 +926,89 @@ function Searcher:ReportAll(deadline)
 	self:SavePending()
 end
 
+-- Small monitor reloaded by the teleport bootstrap after each server transfer.
+local SEARCHER_GUI_SOURCE = [=[
+local Env = (type(getgenv) == "function" and getgenv()) or _G
+local Players = game:GetService("Players")
+local Player = Players.LocalPlayer
+for _ = 1, 40 do
+    if Player and Env.BubbleHopSearcher then break end
+    task.wait(0.25)
+    Player = Players.LocalPlayer
+end
+local Searcher = Env.BubbleHopSearcher
+if not Player or type(Searcher) ~= "table" then return end
+local playerGui = Player:WaitForChild("PlayerGui", 15)
+if not playerGui then return end
+local previous = playerGui:FindFirstChild("BubbleHopSearcherStatus")
+if previous then previous:Destroy() end
+local screen = Instance.new("ScreenGui")
+screen.Name = "BubbleHopSearcherStatus"
+screen.ResetOnSpawn = false
+screen.IgnoreGuiInset = true
+screen.DisplayOrder = 9998
+local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+local width = viewport and math.max(220, math.min(258, viewport.X - 20)) or 248
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.AnchorPoint = Vector2.new(1, 0)
+panel.Position = UDim2.new(1, -10, 0, 42)
+panel.Size = UDim2.fromOffset(width, 116)
+panel.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+panel.BackgroundTransparency = 0.08
+panel.BorderSizePixel = 0
+panel.Parent = screen
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 8)
+corner.Parent = panel
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(90, 105, 130)
+stroke.Transparency = 0.3
+stroke.Thickness = 1
+stroke.Parent = panel
+local title = Instance.new("TextLabel")
+title.BackgroundTransparency = 1
+title.Position = UDim2.fromOffset(10, 6)
+title.Size = UDim2.new(1, -20, 0, 18)
+title.Font = Enum.Font.GothamBold
+title.Text = "BubbleHop · Searcher"
+title.TextColor3 = Color3.fromRGB(235, 239, 247)
+title.TextSize = 12
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = panel
+local details = Instance.new("TextLabel")
+details.Name = "Details"
+details.BackgroundTransparency = 1
+details.Position = UDim2.fromOffset(10, 28)
+details.Size = UDim2.new(1, -20, 1, -34)
+details.Font = Enum.Font.Code
+details.Text = "Starting..."
+details.TextColor3 = Color3.fromRGB(205, 214, 228)
+details.TextSize = 10
+details.TextWrapped = true
+details.TextXAlignment = Enum.TextXAlignment.Left
+details.TextYAlignment = Enum.TextYAlignment.Top
+details.Parent = panel
+screen.Parent = playerGui
+task.spawn(function()
+    while screen.Parent and Env.BubbleHopSearcher == Searcher do
+        local session = Searcher.Session
+        local scan = type(session) == "table" and type(session.scan) == "table" and session.scan or {}
+        local scanned = tonumber(scan.servers) or 0
+        local pending = type(Searcher.Pending) == "table" and #Searcher.Pending or 0
+        local status = tostring(Searcher.Status or "Starting"):gsub("[%c]", " ")
+        local lastError = tostring(Searcher.LastError or "none"):gsub("[%c]", " ")
+        if #status > 90 then status = status:sub(1, 87) .. "..." end
+        if #lastError > 70 then lastError = lastError:sub(1, 67) .. "..." end
+        details.Text = "Status: " .. status
+            .. "\nScanned: " .. tostring(scanned) .. "   Pending: " .. tostring(pending)
+            .. "\nJob: " .. tostring(game.JobId):sub(1, 12)
+            .. "\nLast error: " .. lastError
+        task.wait(1)
+    end
+end)
+]=]
+
 -- Keeps the build being replaced as searcher_source.prev.lua; the boot runs it if the new one fails.
 function Searcher:KeepPrevious(current, newSource)
 	if type(current) == "string" and #current >= 5000 and current ~= newSource then
@@ -943,7 +1040,7 @@ function Searcher:CacheBoot()
 		source = cached
 	else
 		local response = self:HTTP({ Url = URL, Method = "GET", Headers = { ["Cache-Control"] = "no-cache" } }, 2)
-		source = response and response.StatusCode == 200 and response.Body
+		source = response and response.StatusCode == 200 and patchGuiBoot(response.Body)
 		if not valid(source) then
 			source = cached
 		end
@@ -957,6 +1054,10 @@ function Searcher:CacheBoot()
 		if source ~= cached then
 			self:KeepPrevious(cached, source)
 			writefile(SOURCE, source)
+		end
+		local okGui, currentGui = pcall(readfile, "BubbleHop/searcher_gui.lua")
+		if not okGui or currentGui ~= SEARCHER_GUI_SOURCE then
+			writefile("BubbleHop/searcher_gui.lua", SEARCHER_GUI_SOURCE)
 		end
 		local okBoot, current = pcall(readfile, "BubbleHop/searcher_boot.lua")
 		if not okBoot or current ~= bootstrap then
@@ -1287,10 +1388,11 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	if not self:Active() or not self.Running then
 		return
 	end
-	local queued = pcall(Queue, 'loadstring(readfile("BubbleHop/searcher_boot.lua"))()')
-	if not queued then
+	local queued, queueResult = pcall(Queue, 'loadstring(readfile("BubbleHop/searcher_boot.lua"))(); task.spawn(function() pcall(function() assert(loadstring(readfile("BubbleHop/searcher_gui.lua")))() end) end)')
+	if not queued or queueResult == false then
 		self:ReportAll(os.clock() + 2)
-		self.Status = "Teleport queue unavailable"
+		self.Status = "Teleport queue unavailable: " .. tostring(queueResult)
+		self.LastError = self.Status
 		self.Running = false
 		return
 	end
@@ -1319,30 +1421,67 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	if not self:Active() or not self.Running then
 		return
 	end
-	-- No server from the backend or Roblox's list (often a rate limit when many searchers share an
-	-- IP): let Roblox matchmaking pick one rather than staying here, where nothing new can be found.
+
+	-- A successful pcall only means Roblox accepted the request. The transfer can still fail asynchronously.
+	local function attemptTeleport(jobId)
+		self.TeleportFailed, self.TeleportFailure = false, nil
+		local called, callError = pcall(function()
+			if jobId then
+				Teleport:TeleportToPlaceInstance(game.PlaceId, jobId, Player)
+			else
+				Teleport:Teleport(game.PlaceId, Player)
+			end
+		end)
+		if not called then
+			return false, tostring(callError)
+		end
+		local teleportDeadline = os.clock() + 12
+		while self:Active() and self.Running and not self.TeleportFailed and os.clock() < teleportDeadline do
+			task.wait(0.25)
+		end
+		if not self:Active() or not self.Running then
+			return true
+		end
+		if self.TeleportFailed then
+			return false, self.TeleportFailure or "TeleportInitFailed"
+		end
+		return false, "No server transfer started within 12 seconds"
+	end
+
 	self:CheckpointActivity()
-	self.Session.matchmade = not target and os.time() or nil
-	self:Save(PREFIX .. ".session.json", self.Session)
-	self.TeleportFailed = false
-	self.Status = "Hopping"
-	local ok
 	if target then
 		self.Seen[target] = os.time()
 		self:Save(PREFIX .. ".seen.json", self.Seen)
-		ok = pcall(Teleport.TeleportToPlaceInstance, Teleport, game.PlaceId, target, Player)
-	else
-		ok = pcall(Teleport.Teleport, Teleport, game.PlaceId, Player)
 	end
-	if not ok then
-		return
+	self.Session.matchmade = nil
+	if not target then
+		self.Session.matchmade = os.time()
 	end
-	local teleportDeadline = os.clock() + 12
-	repeat
-		task.wait(0.25)
-	until not self:Active() or self.TeleportFailed or os.clock() >= teleportDeadline
-	if target and self.TeleportFailed then
+	self:Save(PREFIX .. ".session.json", self.Session)
+	self.Status = target and "Hopping to selected server" or "Hopping via Roblox matchmaking"
+	local ok, failure = attemptTeleport(target)
+
+	-- If the selected server (including a rejoin to this same JobId) rejects the transfer,
+	-- mark it failed and try Roblox matchmaking rather than remaining stuck here.
+	if not ok and target and self:Active() and self.Running then
 		self:Remember("failed", target, FAILED_LIMIT)
+		self.Session.matchmade = os.time()
+		self:Save(PREFIX .. ".session.json", self.Session)
+		self.Status = "Selected server failed; trying matchmaking: " .. tostring(failure):sub(1, 100)
+		self.LastError = tostring(failure):sub(1, 180)
+		task.wait(1.5)
+		if self:Active() and self.Running then
+			local fallbackOK, fallbackFailure = attemptTeleport(nil)
+			if not fallbackOK and self:Active() and self.Running then
+				self.Status = "Matchmaking teleport failed: " .. tostring(fallbackFailure):sub(1, 100)
+				self.LastError = tostring(fallbackFailure):sub(1, 180)
+				task.wait(3)
+			end
+		end
+	elseif not ok and self:Active() and self.Running then
+		self.Status = "Matchmaking teleport failed: " .. tostring(failure):sub(1, 100)
+		self.LastError = tostring(failure):sub(1, 180)
+		task.wait(3)
 	end
 end
 
@@ -1571,11 +1710,97 @@ assert(
 	"Could not save searcher settings"
 )
 assert(Searcher:CacheBoot(), "Could not cache the full searcher script for hopping")
-Searcher.Connections[#Searcher.Connections + 1] = Teleport.TeleportInitFailed:Connect(function(player)
+Searcher.Connections[#Searcher.Connections + 1] = Teleport.TeleportInitFailed:Connect(function(player, result, errorMessage)
 	if player == Player then
 		Searcher.TeleportFailed = true
+		Searcher.TeleportFailure = tostring(result or "Teleport failed") .. ": " .. tostring(errorMessage or "No error message")
 	end
 end)
+
+-- Compact mobile panel. It only reads existing state once per second; it performs no scans or HTTP requests.
+do
+	local playerGui = Player:WaitForChild("PlayerGui", 15)
+	if playerGui then
+		local previous = playerGui:FindFirstChild("BubbleHopSearcherStatus")
+		if previous then previous:Destroy() end
+
+		local screen = Instance.new("ScreenGui")
+		screen.Name = "BubbleHopSearcherStatus"
+		screen.ResetOnSpawn = false
+		screen.IgnoreGuiInset = true
+		screen.DisplayOrder = 9998
+
+		local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+		local width = viewport and math.max(220, math.min(258, viewport.X - 20)) or 248
+
+		local panel = Instance.new("Frame")
+		panel.Name = "Panel"
+		panel.AnchorPoint = Vector2.new(1, 0)
+		panel.Position = UDim2.new(1, -10, 0, 42)
+		panel.Size = UDim2.fromOffset(width, 116)
+		panel.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+		panel.BackgroundTransparency = 0.08
+		panel.BorderSizePixel = 0
+		panel.Parent = screen
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = panel
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(90, 105, 130)
+		stroke.Transparency = 0.3
+		stroke.Thickness = 1
+		stroke.Parent = panel
+
+		local title = Instance.new("TextLabel")
+		title.BackgroundTransparency = 1
+		title.Position = UDim2.fromOffset(10, 6)
+		title.Size = UDim2.new(1, -20, 0, 18)
+		title.Font = Enum.Font.GothamBold
+		title.Text = "BubbleHop · Searcher"
+		title.TextColor3 = Color3.fromRGB(235, 239, 247)
+		title.TextSize = 12
+		title.TextXAlignment = Enum.TextXAlignment.Left
+		title.Parent = panel
+
+		local details = Instance.new("TextLabel")
+		details.Name = "Details"
+		details.BackgroundTransparency = 1
+		details.Position = UDim2.fromOffset(10, 28)
+		details.Size = UDim2.new(1, -20, 1, -34)
+		details.Font = Enum.Font.Code
+		details.Text = "Starting..."
+		details.TextColor3 = Color3.fromRGB(205, 214, 228)
+		details.TextSize = 10
+		details.TextWrapped = true
+		details.TextXAlignment = Enum.TextXAlignment.Left
+		details.TextYAlignment = Enum.TextYAlignment.Top
+		details.Parent = panel
+
+		screen.Parent = playerGui
+		Searcher.StatusGui = screen
+
+		task.spawn(function()
+			while screen.Parent and Searcher:Active() do
+				local session = Searcher.Session
+				local scan = type(session) == "table" and type(session.scan) == "table" and session.scan or {}
+				local scanned = tonumber(scan.servers) or 0
+				local pending = type(Searcher.Pending) == "table" and #Searcher.Pending or 0
+				local status = tostring(Searcher.Status or "Starting"):gsub("[%c]", " ")
+				local lastError = tostring(Searcher.LastError or "none"):gsub("[%c]", " ")
+				if #status > 90 then status = status:sub(1, 87) .. "..." end
+				if #lastError > 70 then lastError = lastError:sub(1, 67) .. "..." end
+				details.Text = "Status: " .. status
+					.. "\nScanned: " .. tostring(scanned) .. "   Pending: " .. tostring(pending)
+					.. "\nJob: " .. tostring(game.JobId):sub(1, 12)
+					.. "\nLast error: " .. lastError
+				task.wait(1)
+			end
+		end)
+	end
+end
+
 task.spawn(function()
 	if bounce and Searcher.Running then
 		Searcher.Status = "Back in a server it just scanned. Hopping again"
@@ -1584,7 +1809,10 @@ task.spawn(function()
 	while Searcher:Active() do
 		local ok, message = pcall(Searcher.Run, Searcher)
 		if not ok then
-			warn("[BubbleHop Searcher] " .. safeDiagnostic(message, CLIENT_KEY, Searcher.Webhook, Searcher.Room):sub(1, 1000))
+			local diagnostic = safeDiagnostic(message, CLIENT_KEY, Searcher.Webhook, Searcher.Room)
+			Searcher.LastError = diagnostic:sub(1, 180)
+			Searcher.Status = "Error: " .. diagnostic:sub(1, 90)
+			warn("[BubbleHop Searcher] " .. diagnostic:sub(1, 1000))
 			task.wait(3)
 		end
 	end
