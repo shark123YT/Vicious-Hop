@@ -1,4 +1,4 @@
-getgenv()._bhSearcherRelease = "1.27"
+getgenv()._bhSearcherRelease = "1.28"
 if game.PlaceId ~= 1537690962 then
 	return
 end
@@ -55,8 +55,8 @@ local Request = request or http_request or (syn and syn.request)
 local Queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
-local URL = "https://raw.githubusercontent.com/BubbleHop/BubbleHop/refs/heads/main/Searcher.lua"
-local VERSION = "1.27"
+local URL = "https://raw.githubusercontent.com/shark123YT/Vicious-Hop/main/search.lua"
+local VERSION = "1.28"
 local SOURCE = "BubbleHop/searcher_source.lua"
 local PREFIX = "BubbleHop/searcher-" .. Player.UserId
 local FINDING_TTL = 240
@@ -1284,10 +1284,10 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	if not self:Active() or not self.Running then
 		return
 	end
-	local queued = pcall(Queue, 'loadstring(readfile("BubbleHop/searcher_boot.lua"))()')
-	if not queued then
+	local queued, queueResult = pcall(Queue, 'loadstring(readfile("BubbleHop/searcher_boot.lua"))()')
+	if not queued or queueResult == false then
 		self:ReportAll(os.clock() + 2)
-		self.Status = "Teleport queue unavailable"
+		self.Status = "Teleport queue unavailable: " .. tostring(queueResult)
 		self.Running = false
 		return
 	end
@@ -1316,30 +1316,65 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	if not self:Active() or not self.Running then
 		return
 	end
-	-- No server from the backend or Roblox's list (often a rate limit when many searchers share an
-	-- IP): let Roblox matchmaking pick one rather than staying here, where nothing new can be found.
+
+	-- A successful pcall only means Roblox accepted the request. The player can still remain in
+	-- this server if the teleport fails asynchronously; capture that failure and try matchmaking.
+	local function attemptTeleport(jobId)
+		self.TeleportFailed, self.TeleportFailure = false, nil
+		local called, callError = pcall(function()
+			if jobId then
+				Teleport:TeleportToPlaceInstance(game.PlaceId, jobId, Player)
+			else
+				Teleport:Teleport(game.PlaceId, Player)
+			end
+		end)
+		if not called then
+			return false, tostring(callError)
+		end
+		local teleportDeadline = os.clock() + 12
+		while self:Active() and self.Running and not self.TeleportFailed and os.clock() < teleportDeadline do
+			task.wait(0.25)
+		end
+		if not self:Active() or not self.Running then
+			return true
+		end
+		if self.TeleportFailed then
+			return false, self.TeleportFailure or "TeleportInitFailed"
+		end
+		return false, "No server transfer started within 12 seconds"
+	end
+
 	self:CheckpointActivity()
-	self.Session.matchmade = not target and os.time() or nil
-	self:Save(PREFIX .. ".session.json", self.Session)
-	self.TeleportFailed = false
-	self.Status = "Hopping"
-	local ok
 	if target then
 		self.Seen[target] = os.time()
 		self:Save(PREFIX .. ".seen.json", self.Seen)
-		ok = pcall(Teleport.TeleportToPlaceInstance, Teleport, game.PlaceId, target, Player)
-	else
-		ok = pcall(Teleport.Teleport, Teleport, game.PlaceId, Player)
 	end
-	if not ok then
-		return
+	self.Session.matchmade = nil
+	if not target then
+		self.Session.matchmade = os.time()
 	end
-	local teleportDeadline = os.clock() + 12
-	repeat
-		task.wait(0.25)
-	until not self:Active() or self.TeleportFailed or os.clock() >= teleportDeadline
-	if target and self.TeleportFailed then
+	self:Save(PREFIX .. ".session.json", self.Session)
+	self.Status = target and "Hopping to selected server" or "Hopping via Roblox matchmaking"
+	local ok, failure = attemptTeleport(target)
+
+	-- If a selected server is full, closed, or otherwise rejects the transfer, don't stay there:
+	-- mark it failed and immediately ask Roblox matchmaking for a different public server.
+	if not ok and target and self:Active() and self.Running then
 		self:Remember("failed", target, FAILED_LIMIT)
+		self.Session.matchmade = os.time()
+		self:Save(PREFIX .. ".session.json", self.Session)
+		self.Status = "Selected server failed; trying matchmaking: " .. tostring(failure):sub(1, 120)
+		task.wait(1.5)
+		if self:Active() and self.Running then
+			local fallbackOK, fallbackFailure = attemptTeleport(nil)
+			if not fallbackOK and self:Active() and self.Running then
+				self.Status = "Matchmaking teleport failed: " .. tostring(fallbackFailure):sub(1, 120)
+				task.wait(3)
+			end
+		end
+	elseif not ok and self:Active() and self.Running then
+		self.Status = "Matchmaking teleport failed: " .. tostring(failure):sub(1, 120)
+		task.wait(3)
 	end
 end
 
@@ -1568,9 +1603,10 @@ assert(
 	"Could not save searcher settings"
 )
 assert(Searcher:CacheBoot(), "Could not cache the full searcher script for hopping")
-Searcher.Connections[#Searcher.Connections + 1] = Teleport.TeleportInitFailed:Connect(function(player)
+Searcher.Connections[#Searcher.Connections + 1] = Teleport.TeleportInitFailed:Connect(function(player, result, errorMessage)
 	if player == Player then
 		Searcher.TeleportFailed = true
+		Searcher.TeleportFailure = tostring(result or "Teleport failed") .. ": " .. tostring(errorMessage or "No error message")
 	end
 end)
 task.spawn(function()
