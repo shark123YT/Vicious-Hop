@@ -3132,7 +3132,7 @@ end
 
 -- The original BubbleHop source checks BuffTile.GetBuffInfo("Oil") before using Oil.
 -- This avoids consuming another Oil while the 10-minute buff is already active.
-local OIL_SECONDS = 600
+local OIL_SECONDS = 610
 local oilBuffModule
 local function getOilBuffRemaining()
     local ok, started = pcall(function()
