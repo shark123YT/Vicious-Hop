@@ -152,7 +152,7 @@ local STUCK_SECONDS = 2.0
 
 -- Uses the room key already set by your BubbleHop/Searcher environment.
 -- If that environment is not loaded, set getgenv().room_key to the same key on every account.
-local ROOM_KEY = Env.room_key
+local ROOM_KEY = "12345"
 local RELAY_READY = type(ROOM_KEY) == "string"
     and ROOM_KEY ~= ""
     and ROOM_KEY ~= "PASTE_MAIN_ROOM_KEY"
