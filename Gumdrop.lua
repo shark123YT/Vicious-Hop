@@ -78,7 +78,31 @@ local State = {
     shortPollUntil = 0,
     gui = nil,
     navigationGeneration = 0,
+    outputLines = {},
+    relayOnline = false,
+    performance = {
+        antialag = false,
+        hidetokens = false,
+        hidebees = false,
+        hideparticles = false,
+        destroydecor = false,
+    },
 }
+local OutputLabel
+local GumStatusLabel
+local RelayStatusLabel
+
+local function addOutput(message)
+    local stamp = os.date("%H:%M:%S")
+    local line = ("[%s] %s"):format(stamp, tostring(message))
+    table.insert(State.outputLines, 1, line)
+    while #State.outputLines > 5 do
+        table.remove(State.outputLines)
+    end
+    if OutputLabel and OutputLabel.Parent then
+        OutputLabel.Text = table.concat(State.outputLines, "\n")
+    end
+end
 Env.GumdropsRelay = State
 
 local function topicFor(room)
@@ -151,8 +175,11 @@ local function refreshButton()
     if not Button then
         return
     end
-    Button.Text = State.running and "GUMDROPS: ON" or "GUMDROPS: OFF"
-    Button.BackgroundColor3 = State.running and Color3.fromRGB(46, 145, 86) or Color3.fromRGB(145, 64, 64)
+    Button.Text = State.running and "GUMDROPS  •  ON" or "GUMDROPS  •  OFF"
+    Button.BackgroundColor3 = State.running and Color3.fromRGB(39, 139, 91) or Color3.fromRGB(139, 67, 72)
+    if GumStatusLabel and GumStatusLabel.Parent then
+        GumStatusLabel.Text = State.running and "Active on this account" or "Stopped on this account"
+    end
 end
 
 local eventsFolder = ReplicatedStorage:WaitForChild("Events", 15)
@@ -186,10 +213,14 @@ local function setRunning(enabled, runId, startAt)
         return
     end
 
+    local stateChanged = State.running ~= enabled
     State.running = enabled
     State.loopVersion += 1
     local thisLoop = State.loopVersion
     refreshButton()
+    if stateChanged then
+        addOutput(enabled and "Gumdrops loop enabled" or "Gumdrops loop disabled")
+    end
 
     if enabled then
         task.spawn(function()
@@ -256,6 +287,9 @@ local function toggleFromButton()
             })
             if not ok then
                 warn("Gumdrops Relay: could not publish the ON/OFF command; other accounts may not receive it.")
+                addOutput("Relay publish failed; other accounts may not receive the toggle")
+            else
+                addOutput("Relay command sent to shared room")
             end
         end)
     end
@@ -3086,9 +3120,18 @@ local function navigationActive(generation, character)
 end
 
 local NavigationStatus
+local NavPageStatus
 local function setNavigationStatus(message)
+    message = tostring(message)
     if NavigationStatus and NavigationStatus.Parent then
-        NavigationStatus.Text = "NAV: " .. tostring(message)
+        NavigationStatus.Text = "NAV  •  " .. message
+    end
+    if NavPageStatus and NavPageStatus.Parent then
+        NavPageStatus.Text = message
+    end
+    if State.lastNavigationStatus ~= message then
+        State.lastNavigationStatus = message
+        addOutput("Navigation: " .. message)
     end
 end
 
@@ -3367,9 +3410,476 @@ local function copyToClipboard(text)
     return false
 end
 
--- ==========================================
--- UI: TP Now + Copy UserId + Gumdrops ON/OFF
--- ==========================================
+-- ============================================================================
+-- LOCAL PERFORMANCE OPTIONS (based on the supplied BubbleHop main.lua)
+-- All visual changes are client-side. Destroyed objects are not restored until
+-- the account rejoins this server; reversible visual properties are restored.
+-- ============================================================================
+local PerformanceWatchers = {}
+local PerformanceVisuals = {}
+local PerformanceEffects = {
+    ParticleEmitter = true,
+    Trail = true,
+    Beam = true,
+    Smoke = true,
+    Fire = true,
+    Sparkles = true,
+}
+
+local function watchPerformanceFeature(key, signal, callback)
+    if not signal then
+        return
+    end
+    PerformanceWatchers[key] = PerformanceWatchers[key] or {}
+    local connection = signal:Connect(function(...)
+        local ok, err = pcall(callback, ...)
+        if not ok then
+            addOutput(key .. " watcher error: " .. tostring(err):sub(1, 80))
+        end
+    end)
+    table.insert(PerformanceWatchers[key], connection)
+end
+
+local function stopPerformanceWatchers(key)
+    for _, connection in ipairs(PerformanceWatchers[key] or {}) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    PerformanceWatchers[key] = {}
+end
+
+local function visualGroup(key)
+    local group = PerformanceVisuals[key]
+    if not group then
+        group = { changes = {}, targets = {}, connections = {}, writing = false }
+        PerformanceVisuals[key] = group
+    end
+    return group
+end
+
+local function setPerformanceVisual(key, object, property, value)
+    if not object then
+        return
+    end
+    local ok, original = pcall(function()
+        return object[property]
+    end)
+    if not ok then
+        return
+    end
+
+    local group = visualGroup(key)
+    local properties = group.changes[object]
+    if not properties then
+        properties = {}
+        group.changes[object] = properties
+    end
+    if properties[property] == nil then
+        properties[property] = original
+    end
+
+    local targets = group.targets[object]
+    if not targets then
+        targets = {}
+        group.targets[object] = targets
+    end
+    targets[property] = value
+
+    if typeof(object) == "Instance" then
+        local objectConnections = group.connections[object]
+        if not objectConnections then
+            objectConnections = {}
+            group.connections[object] = objectConnections
+        end
+        if not objectConnections[property] then
+            pcall(function()
+                objectConnections[property] = object:GetPropertyChangedSignal(property):Connect(function()
+                    if group.writing then
+                        return
+                    end
+                    local desired = group.targets[object] and group.targets[object][property]
+                    if desired == nil then
+                        return
+                    end
+                    local readOK, current = pcall(function()
+                        return object[property]
+                    end)
+                    if readOK and current ~= desired then
+                        if group.changes[object] then
+                            group.changes[object][property] = current
+                        end
+                        group.writing = true
+                        pcall(function()
+                            object[property] = desired
+                        end)
+                        group.writing = false
+                    end
+                end)
+            end)
+        end
+    end
+
+    group.writing = true
+    pcall(function()
+        if object[property] ~= value then
+            object[property] = value
+        end
+    end)
+    group.writing = false
+end
+
+local function restorePerformanceVisuals(key)
+    local group = PerformanceVisuals[key]
+    if not group then
+        return
+    end
+    for _, objectConnections in pairs(group.connections) do
+        for _, connection in pairs(objectConnections) do
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+    end
+    for object, properties in pairs(group.changes) do
+        for property, original in pairs(properties) do
+            pcall(function()
+                object[property] = original
+            end)
+        end
+    end
+    PerformanceVisuals[key] = nil
+end
+
+local function eachDescendant(folder, callback, key)
+    if not folder then
+        return
+    end
+    for _, object in ipairs(folder:GetDescendants()) do
+        pcall(callback, object)
+    end
+    watchPerformanceFeature(key, folder.DescendantAdded, callback)
+end
+
+local function withWorkspaceFolder(name, key, callback)
+    local folder = workspace:FindFirstChild(name)
+    if folder then
+        callback(folder)
+        return
+    end
+    watchPerformanceFeature(key, workspace.ChildAdded, function(child)
+        if child.Name == name then
+            callback(child)
+            stopPerformanceWatchers(key .. "_pending_" .. name)
+        end
+    end)
+end
+
+local function hideVisualObject(key, object)
+    if object:IsA("BasePart") then
+        setPerformanceVisual(key, object, "LocalTransparencyModifier", 1)
+    elseif object:IsA("Decal") or object:IsA("Texture") then
+        setPerformanceVisual(key, object, "Transparency", 1)
+    elseif PerformanceEffects[object.ClassName] then
+        setPerformanceVisual(key, object, "Enabled", false)
+    end
+end
+
+local function clearChildrenLocally(folder, key)
+    if not folder then
+        return
+    end
+    local count = #folder:GetChildren()
+    pcall(function()
+        folder:ClearAllChildren()
+    end)
+    watchPerformanceFeature(key, folder.ChildAdded, function(child)
+        RunService.Heartbeat:Wait()
+        if child.Parent == folder then
+            pcall(function()
+                child:Destroy()
+            end)
+        end
+    end)
+    return count
+end
+
+local function applyAntiLag(enabled)
+    stopPerformanceWatchers("antialag")
+    if not enabled then
+        restorePerformanceVisuals("antialag")
+        return
+    end
+
+    pcall(function()
+        local rendering = settings().Rendering
+        setPerformanceVisual("antialag", rendering, "QualityLevel", Enum.QualityLevel.Level01)
+    end)
+    for property, value in pairs({
+        GlobalShadows = false,
+        FogStart = 100000,
+        FogEnd = 100000,
+        Brightness = 0,
+    }) do
+        setPerformanceVisual("antialag", game:GetService("Lighting"), property, value)
+    end
+
+    local terrain = workspace:FindFirstChildOfClass("Terrain")
+    for property, value in pairs({
+        WaterWaveSize = 0,
+        WaterWaveSpeed = 0,
+        WaterReflectance = 0,
+        WaterTransparency = 0,
+    }) do
+        setPerformanceVisual("antialag", terrain, property, value)
+    end
+
+    local Lighting = game:GetService("Lighting")
+    local function disablePostEffect(effect)
+        if effect:IsA("PostEffect") then
+            setPerformanceVisual("antialag", effect, "Enabled", false)
+        end
+    end
+    for _, effect in ipairs(Lighting:GetChildren()) do
+        disablePostEffect(effect)
+    end
+    watchPerformanceFeature("antialag", Lighting.ChildAdded, disablePostEffect)
+end
+
+local function applyHideTokens(enabled)
+    stopPerformanceWatchers("hidetokens")
+    if not enabled then
+        restorePerformanceVisuals("hidetokens")
+        return
+    end
+
+    local function attach(folder)
+        if not folder then
+            return
+        end
+        local function hideToken(token)
+            task.wait() -- allow the token icon/decal to appear first
+            if not token.Parent then
+                return
+            end
+            hideVisualObject("hidetokens", token)
+            for _, object in ipairs(token:GetDescendants()) do
+                hideVisualObject("hidetokens", object)
+            end
+        end
+        for _, token in ipairs(folder:GetChildren()) do
+            task.spawn(hideToken, token)
+        end
+        watchPerformanceFeature("hidetokens", folder.ChildAdded, hideToken)
+    end
+
+    for _, folderName in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            attach(folder)
+        else
+            watchPerformanceFeature("hidetokens", workspace.ChildAdded, function(child)
+                if child.Name == folderName then
+                    attach(child)
+                end
+            end)
+        end
+    end
+end
+
+local function applyHideBees(enabled)
+    stopPerformanceWatchers("hidebees")
+    if not enabled then
+        return -- already cleared local bee models cannot be reconstructed before rejoining
+    end
+
+    local function attach(folder)
+        if folder then
+            local count = clearChildrenLocally(folder, "hidebees") or 0
+            addOutput(("Hide Bees removed %d local bee models"):format(count))
+        end
+    end
+    local folder = workspace:FindFirstChild("Bees")
+    if folder then
+        attach(folder)
+    else
+        watchPerformanceFeature("hidebees", workspace.ChildAdded, function(child)
+            if child.Name == "Bees" then
+                attach(child)
+            end
+        end)
+    end
+end
+
+local function applyHideParticles(enabled)
+    stopPerformanceWatchers("hideparticles")
+    if not enabled then
+        restorePerformanceVisuals("hideparticles")
+        return
+    end
+
+    local function hideFolder(folder)
+        eachDescendant(folder, function(object)
+            hideVisualObject("hideparticles", object)
+        end, "hideparticles")
+    end
+    local particles = workspace:FindFirstChild("Particles")
+    if particles then
+        hideFolder(particles)
+    else
+        watchPerformanceFeature("hideparticles", workspace.ChildAdded, function(child)
+            if child.Name == "Particles" then
+                hideFolder(child)
+            end
+        end)
+    end
+
+    local function clearFlames(folder)
+        clearChildrenLocally(folder, "hideparticles")
+    end
+    local flames = workspace:FindFirstChild("PlayerFlames")
+    if flames then
+        clearFlames(flames)
+    else
+        watchPerformanceFeature("hideparticles", workspace.ChildAdded, function(child)
+            if child.Name == "PlayerFlames" then
+                clearFlames(child)
+            end
+        end)
+    end
+
+    -- BubbleHop's original Hide Particles also removes bee-only visual effects,
+    -- while preserving bee models unless Hide Bees is enabled separately.
+    if not State.performance.hidebees then
+        local function removeBeeEffects(object)
+            if PerformanceEffects[object.ClassName] then
+                pcall(function()
+                    object:Destroy()
+                end)
+            end
+        end
+        local bees = workspace:FindFirstChild("Bees")
+        if bees then
+            for _, object in ipairs(bees:GetDescendants()) do
+                removeBeeEffects(object)
+            end
+            watchPerformanceFeature("hideparticles", bees.DescendantAdded, removeBeeEffects)
+        end
+    end
+end
+
+local DESTROY_WORKSPACE = {
+    "Amulets", "Shell Amulets", "Stickbug Amulets", "BallArrowFolder", "BoostBalls", "Campsite", "ClassicMinigame",
+    "Cubs", "Faces", "FieldDecos", "Frame", "Frogs", "Goo", "Paths", "Invisible Walls", "Leaderboards", "Territories",
+    "TheGamesEvent", "TheGames_WideBanners", "Bee Bear Hive", "Noob Bear", "OnettNPC", "Pro Bear", "Top Bear",
+    "BuckoAtHQ", "RileyAtHQ", "Honey", "Lion",
+}
+local DESTROY_DECORATIONS = {
+    "35ZoneCave", "BubbleWandChimney", "TreatBooth", "Coconut Field", "Pepper Patch", "Pine Tree", "SpiderCave",
+    "Petal Shop", "JumpGames", "PEggMaze",
+}
+local DECORATION_PATTERNS = { "Dandelion", "Clover", "Rose", "Sign", "Glider" }
+local MISC_DECORATIONS = { Bamboo = true, Bush = true, Mushroom = true }
+
+local function destroyNamed(parent, name)
+    local object = parent and parent:FindFirstChild(name)
+    if object then
+        pcall(function()
+            object:Destroy()
+        end)
+        return 1
+    end
+    return 0
+end
+
+local function destroyDecorations()
+    local count = 0
+    for _, name in ipairs(DESTROY_WORKSPACE) do
+        count += destroyNamed(workspace, name)
+    end
+    count += destroyNamed(workspace:FindFirstChild("Map"), "Fences")
+    count += destroyNamed(workspace:FindFirstChild("HiveDeco"), "HiveModels")
+
+    local decorations = workspace:FindFirstChild("Decorations")
+    if decorations then
+        local misc = decorations:FindFirstChild("Misc")
+        for _, child in ipairs(misc and misc:GetChildren() or {}) do
+            if MISC_DECORATIONS[child.Name] or child.Name:find("Blue Flower", 1, true) then
+                pcall(function()
+                    child:Destroy()
+                end)
+                count += 1
+            end
+        end
+        for _, name in ipairs(DESTROY_DECORATIONS) do
+            count += destroyNamed(decorations, name)
+        end
+        for _, child in ipairs(decorations:GetChildren()) do
+            local name = child.Name
+            local matched = name == "ShopWord"
+            for _, pattern in ipairs(DECORATION_PATTERNS) do
+                matched = matched or name:find(pattern, 1, true) ~= nil
+            end
+            if matched then
+                pcall(function()
+                    child:Destroy()
+                end)
+                count += 1
+            end
+        end
+    end
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("BasePart") and child.CollisionGroup == "BoostBallBarrier" then
+            pcall(function()
+                child:Destroy()
+            end)
+            count += 1
+        end
+    end
+    return count
+end
+
+local function applyPerformanceFeature(key, enabled)
+    if key == "destroydecor" then
+        if enabled and not State.performance.destroydecor then
+            State.performance.destroydecor = true
+            local ok, count = pcall(destroyDecorations)
+            if ok then
+                addOutput(("Destroy Decorations removed %d local objects; rejoin restores them"):format(count))
+            else
+                addOutput("Destroy Decorations failed: " .. tostring(count):sub(1, 90))
+            end
+        end
+        return
+    end
+
+    State.performance[key] = enabled
+    if key == "antialag" then
+        applyAntiLag(enabled)
+    elseif key == "hidetokens" then
+        applyHideTokens(enabled)
+    elseif key == "hidebees" then
+        applyHideBees(enabled)
+    elseif key == "hideparticles" then
+        applyHideParticles(enabled)
+    end
+    addOutput(key .. (enabled and " enabled" or " disabled"))
+end
+
+local function cleanupPerformance()
+    for key in pairs(PerformanceWatchers) do
+        stopPerformanceWatchers(key)
+    end
+    for key in pairs(PerformanceVisuals) do
+        restorePerformanceVisuals(key)
+    end
+end
+
+-- ============================================================================
+-- UI: clean window with Dashboard / Navigation / Performance / Settings tabs
+-- and a persistent compact output feed.
+-- ============================================================================
 local PlayerGui = Player:WaitForChild("PlayerGui")
 local oldGui = PlayerGui:FindFirstChild("GumdropsRelayGui")
 if oldGui then
@@ -3379,174 +3889,377 @@ end
 local Gui = Instance.new("ScreenGui")
 Gui.Name = "GumdropsRelayGui"
 Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = false
+Gui.DisplayOrder = 20
 Gui.Parent = PlayerGui
 State.gui = Gui
 
-local function makeButton(name, text, size, position, color)
-    local button = Instance.new("TextButton")
-    button.Name = name
-    button.Size = size
-    button.Position = position
-    button.BackgroundColor3 = color
-    button.TextColor3 = Color3.fromRGB(255, 255, 255)
-    button.Text = text
-    button.TextSize = 13
-    button.Font = Enum.Font.GothamBold
-    button.BorderSizePixel = 0
-    button.AutoButtonColor = true
-    button.Parent = Gui
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 6)
-    corner.Parent = button
+local COLORS = {
+    background = Color3.fromRGB(17, 19, 25),
+    surface = Color3.fromRGB(25, 28, 36),
+    surface2 = Color3.fromRGB(31, 35, 45),
+    stroke = Color3.fromRGB(54, 60, 74),
+    text = Color3.fromRGB(238, 241, 247),
+    muted = Color3.fromRGB(151, 160, 177),
+    accent = Color3.fromRGB(83, 133, 230),
+    green = Color3.fromRGB(39, 139, 91),
+    red = Color3.fromRGB(139, 67, 72),
+}
+
+local function make(className, parent, properties)
+    local object = Instance.new(className)
+    for key, value in pairs(properties or {}) do
+        object[key] = value
+    end
+    object.Parent = parent
+    return object
+end
+
+local function round(object, radius)
+    make("UICorner", object, { CornerRadius = UDim.new(0, radius or 8) })
+end
+
+local function outline(object, color)
+    make("UIStroke", object, { Color = color or COLORS.stroke, Thickness = 1, Transparency = 0.15 })
+end
+
+local function label(parent, text, size, position, fontSize, color, bold)
+    return make("TextLabel", parent, {
+        BackgroundTransparency = 1,
+        Size = size,
+        Position = position,
+        Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+        Text = text,
+        TextSize = fontSize or 13,
+        TextColor3 = color or COLORS.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextWrapped = true,
+    })
+end
+
+local function uiButton(parent, name, text, size, position, color)
+    local button = make("TextButton", parent, {
+        Name = name,
+        Size = size,
+        Position = position,
+        BackgroundColor3 = color or COLORS.surface2,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Font = Enum.Font.GothamBold,
+        Text = text,
+        TextSize = 12,
+        TextColor3 = COLORS.text,
+    })
+    round(button, 7)
     return button
 end
 
-local tpButton = makeButton(
-    "TPNow",
-    "Go To Spot",
-    UDim2.fromOffset(165, 30),
-    UDim2.new(0.5, -183, 0.05, 0),
-    Color3.fromRGB(64, 130, 246)
-)
-local copyButton = makeButton(
-    "CopyUserId",
-    "Copy UserId",
-    UDim2.fromOffset(115, 30),
-    UDim2.new(0.5, -12, 0.05, 0),
-    Color3.fromRGB(45, 48, 58)
-)
+local Main = make("Frame", Gui, {
+    Name = "MainWindow",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(590, 445),
+    BackgroundColor3 = COLORS.background,
+    BorderSizePixel = 0,
+})
+round(Main, 12)
+outline(Main, COLORS.stroke)
 
-NavigationStatus = Instance.new("TextLabel")
-NavigationStatus.Name = "NavigationStatus"
-NavigationStatus.Size = UDim2.fromOffset(330, 22)
-NavigationStatus.Position = UDim2.new(0.5, -165, 0.05, 34)
-NavigationStatus.BackgroundTransparency = 1
-NavigationStatus.TextColor3 = Color3.fromRGB(255, 255, 255)
-NavigationStatus.TextStrokeTransparency = 0.35
-NavigationStatus.Text = "NAV: Starting"
-NavigationStatus.TextSize = 12
-NavigationStatus.Font = Enum.Font.GothamBold
-NavigationStatus.Parent = Gui
+local Header = make("Frame", Main, {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 48),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+})
+round(Header, 12)
+make("Frame", Header, {
+    Position = UDim2.new(0, 0, 1, -12),
+    Size = UDim2.new(1, 0, 0, 12),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+})
+label(Header, "GUMDROPS RELAY", UDim2.new(1, -120, 0, 21), UDim2.fromOffset(16, 5), 15, COLORS.text, true)
+label(Header, (Player.Name .. "  •  " .. tostring(Player.UserId)), UDim2.new(1, -130, 0, 16), UDim2.fromOffset(16, 27), 10, COLORS.muted, false)
 
-Button = Instance.new("TextButton")
-Button.Name = "GumdropsToggle"
-Button.AnchorPoint = Vector2.new(1, 1)
-Button.Position = UDim2.new(1, -22, 1, -24)
-Button.Size = UDim2.fromOffset(190, 52)
-Button.BackgroundColor3 = Color3.fromRGB(145, 64, 64)
-Button.BorderSizePixel = 0
-Button.Text = "GUMDROPS: OFF"
-Button.TextColor3 = Color3.fromRGB(255, 255, 255)
-Button.TextSize = 17
-Button.Font = Enum.Font.GothamBold
-Button.AutoButtonColor = true
-Button.Parent = Gui
-local gumCorner = Instance.new("UICorner")
-gumCorner.CornerRadius = UDim.new(0, 10)
-gumCorner.Parent = Button
+local Minimize = uiButton(Header, "Minimize", "—", UDim2.fromOffset(28, 26), UDim2.new(1, -76, 0, 11), COLORS.surface2)
+local Close = uiButton(Header, "Close", "×", UDim2.fromOffset(28, 26), UDim2.new(1, -40, 0, 11), COLORS.surface2)
+
+local TabBar = make("Frame", Main, {
+    Name = "TabBar",
+    Position = UDim2.fromOffset(12, 56),
+    Size = UDim2.new(1, -24, 0, 34),
+    BackgroundTransparency = 1,
+})
+local TabNames = { "Dashboard", "Navigation", "Performance", "Settings" }
+local Pages = {}
+local TabButtons = {}
+local ActiveTab = "Dashboard"
+
+local PageHost = make("Frame", Main, {
+    Name = "PageHost",
+    Position = UDim2.fromOffset(12, 96),
+    Size = UDim2.new(1, -24, 0, 252),
+    BackgroundTransparency = 1,
+})
+
+for index, tabName in ipairs(TabNames) do
+    local width = (TabBar.AbsoluteSize.X > 0 and TabBar.AbsoluteSize.X or 566) / #TabNames
+    local button = uiButton(TabBar, tabName .. "Tab", tabName, UDim2.new(0, 132, 1, 0), UDim2.new(0, (index - 1) * 138, 0, 0), COLORS.surface2)
+    button.Size = UDim2.new(0.25, -5, 1, 0)
+    button.Position = UDim2.new((index - 1) * 0.25, (index - 1) * 2, 0, 0)
+    TabButtons[tabName] = button
+    Pages[tabName] = make("Frame", PageHost, {
+        Name = tabName .. "Page",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = tabName == ActiveTab,
+    })
+end
+
+local function showTab(name)
+    ActiveTab = name
+    for tabName, page in pairs(Pages) do
+        page.Visible = tabName == name
+        local button = TabButtons[tabName]
+        button.BackgroundColor3 = tabName == name and COLORS.accent or COLORS.surface2
+    end
+end
+for tabName, button in pairs(TabButtons) do
+    button.Activated:Connect(function()
+        showTab(tabName)
+    end)
+end
+showTab(ActiveTab)
+
+-- Dashboard page
+local Dashboard = Pages.Dashboard
+local GumCard = make("Frame", Dashboard, {
+    Position = UDim2.fromOffset(0, 0),
+    Size = UDim2.new(1, 0, 0, 94),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+})
+round(GumCard, 9)
+label(GumCard, "Gumdrops automation", UDim2.new(1, -190, 0, 22), UDim2.fromOffset(14, 9), 14, COLORS.text, true)
+GumStatusLabel = label(GumCard, "Stopped on this account", UDim2.new(1, -190, 0, 18), UDim2.fromOffset(14, 34), 11, COLORS.muted, false)
+label(GumCard, "One activation every 2010 ms", UDim2.new(1, -190, 0, 18), UDim2.fromOffset(14, 59), 11, COLORS.muted, false)
+Button = uiButton(GumCard, "GumdropsToggle", "GUMDROPS  •  OFF", UDim2.fromOffset(158, 48), UDim2.new(1, -172, 0.5, -24), COLORS.red)
+Button.TextSize = 14
+
+local NavCard = make("Frame", Dashboard, {
+    Position = UDim2.fromOffset(0, 103),
+    Size = UDim2.new(0.5, -5, 0, 62),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+})
+round(NavCard, 9)
+label(NavCard, "POSITIONING", UDim2.new(1, -14, 0, 18), UDim2.fromOffset(12, 6), 10, COLORS.muted, true)
+NavigationStatus = label(NavCard, "NAV  •  Starting", UDim2.new(1, -20, 0, 29), UDim2.fromOffset(12, 25), 11, COLORS.text, true)
+
+local RelayCard = make("Frame", Dashboard, {
+    Position = UDim2.new(0.5, 5, 0, 103),
+    Size = UDim2.new(0.5, -5, 0, 62),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+})
+round(RelayCard, 9)
+label(RelayCard, "RELAY CONTROL", UDim2.new(1, -14, 0, 18), UDim2.fromOffset(12, 6), 10, COLORS.muted, true)
+RelayStatusLabel = label(RelayCard, RELAY_READY and "Room key loaded" or "Local-only mode", UDim2.new(1, -20, 0, 29), UDim2.fromOffset(12, 25), 11, RELAY_READY and COLORS.green or COLORS.muted, true)
+
+local quickNav = uiButton(Dashboard, "QuickNavigate", "Go To Assigned Spot", UDim2.new(0.5, -5, 0, 34), UDim2.fromOffset(0, 174), COLORS.accent)
+local quickCopy = uiButton(Dashboard, "QuickCopy", "Copy UserId", UDim2.new(0.5, -5, 0, 34), UDim2.new(0.5, 5, 0, 174), COLORS.surface2)
+
+-- Navigation page
+local NavigationPage = Pages.Navigation
+local assignedPosition = getAssignedPosition()
+local assignedText = assignedPosition and ("X  " .. math.floor(assignedPosition.X * 100) / 100 .. "     Y  " .. math.floor(assignedPosition.Y * 100) / 100 .. "     Z  " .. math.floor(assignedPosition.Z * 100) / 100) or "No position assigned to this UserId"
+label(NavigationPage, "ASSIGNED ACCOUNT", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 8), 10, COLORS.muted, true)
+label(NavigationPage, tostring(Player.UserId), UDim2.new(1, 0, 0, 25), UDim2.fromOffset(0, 27), 15, COLORS.text, true)
+label(NavigationPage, "TARGET COORDINATES", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 62), 10, COLORS.muted, true)
+label(NavigationPage, assignedText, UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 81), 13, COLORS.text, true)
+NavPageStatus = label(NavigationPage, "Waiting for navigation...", UDim2.new(1, 0, 0, 36), UDim2.fromOffset(0, 113), 12, COLORS.muted, false)
+local tpButton = uiButton(NavigationPage, "TPNow", "Re-route to Spot", UDim2.fromOffset(170, 36), UDim2.fromOffset(0, 165), COLORS.accent)
+local copyButton = uiButton(NavigationPage, "CopyUserId", "Copy UserId", UDim2.fromOffset(130, 36), UDim2.fromOffset(180, 165), COLORS.surface2)
+
+-- Performance page
+local PerformancePage = Pages.Performance
+label(PerformancePage, "CLIENT-SIDE VISUAL OPTIMIZATION", UDim2.new(1, 0, 0, 19), UDim2.fromOffset(0, 0), 10, COLORS.muted, true)
+label(PerformancePage, "Some cleanup is destructive until you rejoin the server.", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 18), 10, COLORS.muted, false)
+
+local function makePerformanceToggle(y, key, title, description, oneWay)
+    local row = make("Frame", PerformancePage, {
+        Position = UDim2.fromOffset(0, y),
+        Size = UDim2.new(1, 0, 0, 39),
+        BackgroundColor3 = COLORS.surface,
+        BorderSizePixel = 0,
+    })
+    round(row, 7)
+    label(row, title, UDim2.new(1, -118, 0, 18), UDim2.fromOffset(10, 3), 11, COLORS.text, true)
+    label(row, description, UDim2.new(1, -118, 0, 15), UDim2.fromOffset(10, 20), 9, COLORS.muted, false)
+    local toggle = uiButton(row, key .. "Toggle", "OFF", UDim2.fromOffset(78, 27), UDim2.new(1, -88, 0.5, -13.5), COLORS.red)
+    local function refresh()
+        local active = State.performance[key] == true
+        toggle.Text = oneWay and active and "APPLIED" or (active and "ON" or "OFF")
+        toggle.BackgroundColor3 = active and COLORS.green or COLORS.red
+        toggle.AutoButtonColor = not (oneWay and active)
+    end
+    toggle.Activated:Connect(function()
+        if oneWay and State.performance[key] then
+            return
+        end
+        applyPerformanceFeature(key, not State.performance[key])
+        refresh()
+    end)
+    refresh()
+end
+
+makePerformanceToggle(42, "antialag", "Anti Lag", "Lower quality, shadows, fog, water and post effects", false)
+makePerformanceToggle(85, "hidetokens", "Hide Tokens", "Hide collectible visuals locally; restore when disabled", false)
+makePerformanceToggle(128, "hidebees", "Hide Bees", "Clear local bee models; newly spawned bees are also cleared", false)
+makePerformanceToggle(171, "hideparticles", "Hide Particles", "Hide particle visuals and clear player flame effects", false)
+makePerformanceToggle(214, "destroydecor", "Destroy Decorations", "Remove the original BubbleHop decoration list until rejoin", true)
+
+-- Settings page
+local SettingsPage = Pages.Settings
+label(SettingsPage, "ACCOUNT", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 8), 10, COLORS.muted, true)
+label(SettingsPage, Player.Name .. "  /  " .. tostring(Player.UserId), UDim2.new(1, 0, 0, 26), UDim2.fromOffset(0, 28), 14, COLORS.text, true)
+label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 66), 10, COLORS.muted, true)
+label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 40), UDim2.fromOffset(0, 85), 11, RELAY_READY and COLORS.green or COLORS.muted, false)
+label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 133), 10, COLORS.muted, true)
+label(SettingsPage, "Gumdrops interval: 2010 ms     •     Relay heartbeat: 35 s", UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 152), 11, COLORS.text, false)
+
+-- Persistent compact output panel
+local OutputCard = make("Frame", Main, {
+    Name = "OutputPanel",
+    Position = UDim2.fromOffset(12, 350),
+    Size = UDim2.new(1, -24, 0, 82),
+    BackgroundColor3 = Color3.fromRGB(12, 14, 19),
+    BorderSizePixel = 0,
+})
+round(OutputCard, 8)
+label(OutputCard, "OUTPUT", UDim2.new(1, -20, 0, 17), UDim2.fromOffset(10, 5), 9, COLORS.muted, true)
+OutputLabel = label(OutputCard, "Ready. Navigation runs independently of Gumdrops.", UDim2.new(1, -20, 1, -27), UDim2.fromOffset(10, 22), 9, Color3.fromRGB(192, 202, 217), false)
+OutputLabel.TextYAlignment = Enum.TextYAlignment.Top
+OutputLabel.Font = Enum.Font.Code
+OutputLabel.TextWrapped = false
+OutputLabel.TextTruncate = Enum.TextTruncate.AtEnd
+if #State.outputLines > 0 then
+    OutputLabel.Text = table.concat(State.outputLines, "\n")
+end
+
+local Reopen = uiButton(Gui, "Reopen", "OPEN RELAY", UDim2.fromOffset(112, 30), UDim2.new(1, -128, 1, -48), COLORS.accent)
+Reopen.Visible = false
+
+local function setWindowVisible(visible)
+    Main.Visible = visible
+    Reopen.Visible = not visible
+end
+Minimize.Activated:Connect(function()
+    setWindowVisible(false)
+end)
+Close.Activated:Connect(function()
+    setWindowVisible(false)
+end)
+Reopen.Activated:Connect(function()
+    setWindowVisible(true)
+end)
+
+-- Drag window from header (mouse or touch).
+local UserInputService = game:GetService("UserInputService")
+local dragging, dragInput, dragStart, startPosition
+Header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPosition = Main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+Header.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+State.dragConnection = UserInputService.InputChanged:Connect(function(input)
+    if dragging and input == dragInput then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+    end
+end)
 
 Button.Activated:Connect(toggleFromButton)
 refreshButton()
+if not RELAY_READY then
+    addOutput("Relay key missing; only local Gumdrops control is available")
+else
+    addOutput("Relay room key loaded")
+end
 
-tpButton.Activated:Connect(function()
+local function runNavigation()
     tpButton.Text = "Re-routing..."
     State.navigationGeneration += 1
     local gen = State.navigationGeneration
     task.spawn(function()
-        local character = Player.Character or Player.CharacterAdded:Wait()
-        character:WaitForChild("HumanoidRootPart", 15)
-        if not navigationActive(gen, character) then
-            return
+        local ok, err = pcall(function()
+            local character = Player.Character or Player.CharacterAdded:Wait()
+            character:WaitForChild("HumanoidRootPart", 15)
+            if not navigationActive(gen, character) then
+                return
+            end
+            local hive = claimOrFindOwnHive(gen, character)
+            if not navigationActive(gen, character) then
+                return
+            end
+            local platform = hive and hive:FindFirstChild("Platform")
+            if platform and platform:IsA("BasePart") then
+                navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
+            end
+            local target = getAssignedPosition()
+            if target then
+                local reached = navigateTo(target, gen, character, "Walking to assigned spot")
+                setNavigationStatus(reached and "At assigned spot" or "Could not reach spot")
+            else
+                setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
+            end
+        end)
+        if not ok then
+            setNavigationStatus("ERROR: " .. tostring(err):sub(1, 90))
         end
-        local hive = claimOrFindOwnHive(gen, character)
-        local platform = hive and hive:FindFirstChild("Platform")
-        if platform and platform:IsA("BasePart") then
-            navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
+        if tpButton and tpButton.Parent then
+            tpButton.Text = "Re-route to Spot"
         end
-        local target = getAssignedPosition()
-        if target then
-            local ok = navigateTo(target, gen, character, "Walking to assigned spot")
-            setNavigationStatus(ok and "At assigned spot" or "Could not reach spot")
-        else
-            setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
-        end
-        tpButton.Text = "Go To Spot"
     end)
-end)
+end
 
-copyButton.Activated:Connect(function()
+quickNav.Activated:Connect(runNavigation)
+tpButton.Activated:Connect(runNavigation)
+
+local function scheduleNavigation(reason)
+    if reason == "respawn" then
+        addOutput("Character respawned; re-running navigation")
+    end
+    runNavigation()
+end
+
+local function copyAccountId()
     local idString = tostring(getUserIdToCopy())
     local ok = copyToClipboard(idString)
-    print("UserId:", idString, ok and "(copied)" or "(clipboard unavailable)")
-    copyButton.Text = ok and ("Copied: " .. idString) or ("ID: " .. idString)
+    addOutput("UserId " .. idString .. (ok and " copied" or " (clipboard unavailable)"))
+    copyButton.Text = ok and "Copied!" or "Copy UserId"
     task.delay(1.5, function()
         if copyButton and copyButton.Parent then
             copyButton.Text = "Copy UserId"
         end
     end)
-end)
-
--- This worker is intentionally independent of State.running (the Gumdrops switch).
-local function scheduleNavigation(reason)
-    State.navigationGeneration += 1
-    local gen = State.navigationGeneration
-    task.spawn(function()
-        local workerOk, workerError = pcall(function()
-        local character = Player.Character or Player.CharacterAdded:Wait()
-        if not navigationActive(gen, character) then
-            return
-        end
-        local root = character:WaitForChild("HumanoidRootPart", 20)
-        if not root or not navigationActive(gen, character) then
-            return
-        end
-        task.wait(0.25)
-        if not navigationActive(gen, character) then
-            return
-        end
-
-        local target = getAssignedPosition()
-        setNavigationStatus("Finding hive for UserId " .. tostring(Player.UserId))
-        local hive = claimOrFindOwnHive(gen, character)
-        if not navigationActive(gen, character) then
-            return
-        end
-        if not hive then
-            setNavigationStatus("Could not find or claim hive")
-            warn("Gumdrops Relay: navigation could not find or claim a hive.")
-            return
-        end
-
-        local platform = hive:FindFirstChild("Platform")
-        if platform and platform:IsA("BasePart") then
-            if not navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Walking to own hive") then
-                setNavigationStatus("Hive approach failed; trying assigned spot")
-            end
-        end
-
-        if not navigationActive(gen, character) then
-            return
-        end
-        if not target then
-            setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
-            warn("Gumdrops Relay: add this account's UserId to ASSIGNED_POSITIONS.")
-            return
-        end
-
-        local reached = navigateTo(target, gen, character, "Walking to assigned spot")
-        if navigationActive(gen, character) then
-            setNavigationStatus(reached and "At assigned spot" or "Could not reach assigned spot")
-            if not reached then
-                warn("Gumdrops Relay: could not reach assigned position for UserId " .. tostring(Player.UserId))
-            end
-        end
-        end)
-        if not workerOk then
-            setNavigationStatus("ERROR: " .. tostring(workerError):sub(1, 90))
-            warn("Gumdrops Relay navigation error: " .. tostring(workerError))
-        end
-    end)
 end
+quickCopy.Activated:Connect(copyAccountId)
+copyButton.Activated:Connect(copyAccountId)
 
 local CharacterAddedConnection = Player.CharacterAdded:Connect(function(character)
     task.spawn(function()
@@ -3597,7 +4310,23 @@ local function pollOnce()
         return false, false
     end
     if code ~= 200 or type(response.Body) ~= "string" then
+        if State.relayOnline then
+            State.relayOnline = false
+            if RelayStatusLabel and RelayStatusLabel.Parent then
+                RelayStatusLabel.Text = "Relay temporarily unavailable"
+                RelayStatusLabel.TextColor3 = COLORS.red
+            end
+            addOutput("Relay connection lost; retrying")
+        end
         return false, false
+    end
+    if not State.relayOnline then
+        State.relayOnline = true
+        if RelayStatusLabel and RelayStatusLabel.Parent then
+            RelayStatusLabel.Text = "Connected to shared room"
+            RelayStatusLabel.TextColor3 = COLORS.green
+        end
+        addOutput("Relay connected")
     end
 
     local longPollHeader = false
@@ -3663,12 +4392,18 @@ end
 
 State.shutdown = function()
     State.alive = false
+    cleanupPerformance()
     State.running = false
     State.loopVersion += 1
     State.navigationGeneration += 1
     if CharacterAddedConnection then
         pcall(function()
             CharacterAddedConnection:Disconnect()
+        end)
+    end
+    if State.dragConnection then
+        pcall(function()
+            State.dragConnection:Disconnect()
         end)
     end
     if State.gui then
@@ -3679,4 +4414,5 @@ State.shutdown = function()
 end
 
 -- Initial positioning starts as soon as the UI and navigation controls are ready.
+addOutput("UI ready; starting hive and spot navigation")
 scheduleNavigation("startup")
