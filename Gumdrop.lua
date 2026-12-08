@@ -136,7 +136,7 @@ local LOADED_PERFORMANCE_CONFIG, CONFIG_LOADED_OK = loadPerformanceConfig()
 -- ==========================================
 local ASSIGNED_POSITIONS = {
     { UserId = 10870066840, Position = Vector3.new(-74, 20.00, 10), ClaimHive = true },
-    { UserId = 0, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
+    { UserId = 10861821740, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
     { UserId = 0, Position = Vector3.new(-18, 20.00, -38), ClaimHive = true },
     { UserId = 0, Position = Vector3.new(-74, 20.00, -38), ClaimHive = true },
 }
