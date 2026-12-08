@@ -1,6 +1,6 @@
--- Gumdrops Relay + Atlas hive positioning (navigation reliability revision)
--- Run this same script on each account. Relay ON/OFF controls only Gumdrops;
--- hive claiming and assigned-position navigation run independently of that toggle.
+-- Gumdrops Relay + Atlas hive positioning (position-gated Gumdrops/Oil + full performance panel)
+-- Run this same script on each account. The shared ON/OFF state controls Gumdrops and Oil.
+-- Both consumables are gated to the account's assigned spot; navigation runs independently.
 
 local Env = (getgenv and getgenv()) or _G
 
@@ -80,17 +80,31 @@ local State = {
     navigationGeneration = 0,
     outputLines = {},
     relayOnline = false,
+    inPosition = false,
+    oilCountdown = nil,
+    oilLastClock = nil,
+    oilSyncNeeded = true,
     performance = {
         antialag = false,
         hidetokens = false,
-        hidebees = false,
+        honeytokens = false,
         hideparticles = false,
+        hidebees = false,
+        hidescenery = false,
+        hideballoons = false,
+        destroytextures = false,
         destroydecor = false,
+        hide3d = false,
+        hideactors = false,
+        hidegameui = false,
     },
 }
 local OutputLabel
 local GumStatusLabel
 local RelayStatusLabel
+local PositionGateLabel
+local OilStatusLabel
+local isPlayerAtAssignedPosition
 
 local function addOutput(message)
     local stamp = os.date("%H:%M:%S")
@@ -215,6 +229,7 @@ local function setRunning(enabled, runId, startAt)
 
     local stateChanged = State.running ~= enabled
     State.running = enabled
+    State.oilSyncNeeded = true
     State.loopVersion += 1
     local thisLoop = State.loopVersion
     refreshButton()
@@ -240,16 +255,18 @@ local function setRunning(enabled, runId, startAt)
                     break
                 end
 
-                local ok, err = pcall(function()
-                    if not Event then
-                        error("PlayerActivesCommand is unavailable")
+                if State.inPosition and isPlayerAtAssignedPosition and isPlayerAtAssignedPosition() then
+                    local ok, err = pcall(function()
+                        if not Event then
+                            error("PlayerActivesCommand is unavailable")
+                        end
+                        Event:FireServer({
+                            Name = "Gumdrops",
+                        })
+                    end)
+                    if not ok then
+                        warn("Gumdrops Relay: FireServer failed: " .. tostring(err))
                     end
-                    Event:FireServer({
-                        Name = "Gumdrops",
-                    })
-                end)
-                if not ok then
-                    warn("Gumdrops Relay: FireServer failed: " .. tostring(err))
                 end
 
                 nextTick += INTERVAL_MS
@@ -3113,6 +3130,44 @@ local function flatOffset(rootPosition, targetPosition)
     return Vector3.new(targetPosition.X - rootPosition.X, 0, targetPosition.Z - rootPosition.Z)
 end
 
+-- The original BubbleHop source checks BuffTile.GetBuffInfo("Oil") before using Oil.
+-- This avoids consuming another Oil while the 10-minute buff is already active.
+local OIL_SECONDS = 600
+local oilBuffModule
+local function getOilBuffRemaining()
+    local ok, started = pcall(function()
+        if not oilBuffModule then
+            local guiFolder = ReplicatedStorage:FindFirstChild("Gui")
+            local tileFolder = guiFolder and guiFolder:FindFirstChild("TileDisplay")
+            local moduleScript = tileFolder and tileFolder:FindFirstChild("BuffTile")
+            if not moduleScript then
+                error("BuffTile module unavailable")
+            end
+            oilBuffModule = require(moduleScript)
+        end
+        return oilBuffModule.GetBuffInfo("Oil")
+    end)
+    if not ok then
+        return nil
+    end
+    if type(started) ~= "number" then
+        return 0
+    end
+    return math.max(0, OIL_SECONDS - (os.time() - started))
+end
+
+isPlayerAtAssignedPosition = function()
+    local target = getAssignedPosition()
+    local character = Player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not target or not root then
+        return false
+    end
+    -- Match navigation's final X/Z radius. Y is deliberately ignored because the
+    -- avatar root can sit slightly above/below the coordinate while standing there.
+    return flatOffset(root.Position, target).Magnitude <= ARRIVAL_RADIUS
+end
+
 local function navigationActive(generation, character)
     return State.alive
         and State.navigationGeneration == generation
@@ -3411,9 +3466,9 @@ local function copyToClipboard(text)
 end
 
 -- ============================================================================
--- LOCAL PERFORMANCE OPTIONS (based on the supplied BubbleHop main.lua)
--- All visual changes are client-side. Destroyed objects are not restored until
--- the account rejoins this server; reversible visual properties are restored.
+-- LOCAL PERFORMANCE OPTIONS (based on the exact feature set in the supplied BubbleHop main.lua)
+-- Reversible visuals are restored when switched off. Destructive cleanup is local
+-- to this client and remains applied until the account rejoins the server.
 -- ============================================================================
 local PerformanceWatchers = {}
 local PerformanceVisuals = {}
@@ -3425,6 +3480,7 @@ local PerformanceEffects = {
     Fire = true,
     Sparkles = true,
 }
+local HONEY_TOKEN_ICON = "1472135114"
 
 local function watchPerformanceFeature(key, signal, callback)
     if not signal then
@@ -3447,6 +3503,12 @@ local function stopPerformanceWatchers(key)
         end)
     end
     PerformanceWatchers[key] = {}
+end
+
+local function stopAllPerformanceWatchers()
+    for key in pairs(PerformanceWatchers) do
+        stopPerformanceWatchers(key)
+    end
 end
 
 local function visualGroup(key)
@@ -3561,20 +3623,6 @@ local function eachDescendant(folder, callback, key)
     watchPerformanceFeature(key, folder.DescendantAdded, callback)
 end
 
-local function withWorkspaceFolder(name, key, callback)
-    local folder = workspace:FindFirstChild(name)
-    if folder then
-        callback(folder)
-        return
-    end
-    watchPerformanceFeature(key, workspace.ChildAdded, function(child)
-        if child.Name == name then
-            callback(child)
-            stopPerformanceWatchers(key .. "_pending_" .. name)
-        end
-    end)
-end
-
 local function hideVisualObject(key, object)
     if object:IsA("BasePart") then
         setPerformanceVisual(key, object, "LocalTransparencyModifier", 1)
@@ -3587,7 +3635,7 @@ end
 
 local function clearChildrenLocally(folder, key)
     if not folder then
-        return
+        return 0
     end
     local count = #folder:GetChildren()
     pcall(function()
@@ -3604,6 +3652,100 @@ local function clearChildrenLocally(folder, key)
     return count
 end
 
+local function destroyNamed(parent, name)
+    local object = parent and parent:FindFirstChild(name)
+    if object then
+        pcall(function()
+            object:Destroy()
+        end)
+        return 1
+    end
+    return 0
+end
+
+-- Exact named cleanup lists from BubbleHop main.txt.
+local DESTROY_WORKSPACE = {
+    "Amulets", "Shell Amulets", "Stickbug Amulets", "BallArrowFolder", "BoostBalls", "Campsite", "ClassicMinigame",
+    "Cubs", "Faces", "FieldDecos", "Frame", "Frogs", "Goo", "Paths", "Invisible Walls", "Leaderboards", "Territories",
+    "TheGamesEvent", "TheGames_WideBanners", "Bee Bear Hive", "Noob Bear", "OnettNPC", "Pro Bear", "Top Bear",
+    "BuckoAtHQ", "RileyAtHQ", "Honey", "Lion",
+}
+local DESTROY_DECORATIONS = {
+    "35ZoneCave", "BubbleWandChimney", "TreatBooth", "Coconut Field", "Pepper Patch", "Pine Tree", "SpiderCave",
+    "Petal Shop", "JumpGames", "PEggMaze",
+}
+local DECORATION_PATTERNS = { "Dandelion", "Clover", "Rose", "Sign", "Glider" }
+local MISC_DECORATIONS = { Bamboo = true, Bush = true, Mushroom = true }
+
+local function destroyDecorations()
+    local count = 0
+    for _, name in ipairs(DESTROY_WORKSPACE) do
+        count += destroyNamed(workspace, name)
+    end
+    count += destroyNamed(workspace:FindFirstChild("Map"), "Fences")
+    count += destroyNamed(workspace:FindFirstChild("HiveDeco"), "HiveModels")
+
+    local decorations = workspace:FindFirstChild("Decorations")
+    if decorations then
+        local misc = decorations:FindFirstChild("Misc")
+        for _, child in ipairs(misc and misc:GetChildren() or {}) do
+            if MISC_DECORATIONS[child.Name] or child.Name:find("Blue Flower", 1, true) then
+                pcall(function() child:Destroy() end)
+                count += 1
+            end
+        end
+        for _, name in ipairs(DESTROY_DECORATIONS) do
+            count += destroyNamed(decorations, name)
+        end
+        for _, child in ipairs(decorations:GetChildren()) do
+            local name = child.Name
+            local matched = name == "ShopWord"
+            for _, pattern in ipairs(DECORATION_PATTERNS) do
+                matched = matched or name:find(pattern, 1, true) ~= nil
+            end
+            if matched then
+                pcall(function() child:Destroy() end)
+                count += 1
+            end
+        end
+    end
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("BasePart") and child.CollisionGroup == "BoostBallBarrier" then
+            pcall(function() child:Destroy() end)
+            count += 1
+        end
+    end
+
+    -- BubbleHop's original route graph removes the three Treat Booth nodes
+    -- when that decoration set is destroyed, so the walker cannot route through
+    -- the removed booth footprint.
+    local removedNodes = { 3263, 3264, 3265 }
+    for _, nodeId in ipairs(removedNodes) do
+        local node = WalkGraph.nodes[nodeId]
+        if node then
+            for peer in pairs(node.edges) do
+                local other = WalkGraph.nodes[peer]
+                if other then other.edges[nodeId] = nil end
+            end
+            WalkGraph.nodes[nodeId] = nil
+        end
+    end
+    for _, node in pairs(WalkGraph.nodes) do
+        for _, nodeId in ipairs(removedNodes) do
+            node.edges[nodeId] = nil
+        end
+    end
+    for _, bucket in pairs(WalkGraph.grid) do
+        for index = #bucket, 1, -1 do
+            if table.find(removedNodes, bucket[index]) then
+                table.remove(bucket, index)
+            end
+        end
+    end
+    return count
+end
+
 local function applyAntiLag(enabled)
     stopPerformanceWatchers("antialag")
     if not enabled then
@@ -3612,29 +3754,16 @@ local function applyAntiLag(enabled)
     end
 
     pcall(function()
-        local rendering = settings().Rendering
-        setPerformanceVisual("antialag", rendering, "QualityLevel", Enum.QualityLevel.Level01)
+        setPerformanceVisual("antialag", settings().Rendering, "QualityLevel", Enum.QualityLevel.Level01)
     end)
-    for property, value in pairs({
-        GlobalShadows = false,
-        FogStart = 100000,
-        FogEnd = 100000,
-        Brightness = 0,
-    }) do
-        setPerformanceVisual("antialag", game:GetService("Lighting"), property, value)
+    local Lighting = game:GetService("Lighting")
+    for property, value in pairs({ GlobalShadows = false, FogStart = 100000, FogEnd = 100000, Brightness = 0 }) do
+        setPerformanceVisual("antialag", Lighting, property, value)
     end
-
     local terrain = workspace:FindFirstChildOfClass("Terrain")
-    for property, value in pairs({
-        WaterWaveSize = 0,
-        WaterWaveSpeed = 0,
-        WaterReflectance = 0,
-        WaterTransparency = 0,
-    }) do
+    for property, value in pairs({ WaterWaveSize = 0, WaterWaveSpeed = 0, WaterReflectance = 0, WaterTransparency = 0 }) do
         setPerformanceVisual("antialag", terrain, property, value)
     end
-
-    local Lighting = game:GetService("Lighting")
     local function disablePostEffect(effect)
         if effect:IsA("PostEffect") then
             setPerformanceVisual("antialag", effect, "Enabled", false)
@@ -3644,6 +3773,11 @@ local function applyAntiLag(enabled)
         disablePostEffect(effect)
     end
     watchPerformanceFeature("antialag", Lighting.ChildAdded, disablePostEffect)
+end
+
+local function tokenIcon(token)
+    local decal = token and token:FindFirstChildWhichIsA("Decal", true)
+    return decal and tostring(decal.Texture):match("%d+") or ""
 end
 
 local function applyHideTokens(enabled)
@@ -3658,8 +3792,11 @@ local function applyHideTokens(enabled)
             return
         end
         local function hideToken(token)
-            task.wait() -- allow the token icon/decal to appear first
+            task.wait() -- allow the icon/decal to arrive before reading the token icon
             if not token.Parent then
+                return
+            end
+            if State.performance.honeytokens and tokenIcon(token) ~= HONEY_TOKEN_ICON then
                 return
             end
             hideVisualObject("hidetokens", token)
@@ -3692,10 +3829,9 @@ local function applyHideBees(enabled)
     if not enabled then
         return -- already cleared local bee models cannot be reconstructed before rejoining
     end
-
     local function attach(folder)
         if folder then
-            local count = clearChildrenLocally(folder, "hidebees") or 0
+            local count = clearChildrenLocally(folder, "hidebees")
             addOutput(("Hide Bees removed %d local bee models"):format(count))
         end
     end
@@ -3704,9 +3840,7 @@ local function applyHideBees(enabled)
         attach(folder)
     else
         watchPerformanceFeature("hidebees", workspace.ChildAdded, function(child)
-            if child.Name == "Bees" then
-                attach(child)
-            end
+            if child.Name == "Bees" then attach(child) end
         end)
     end
 end
@@ -3723,121 +3857,177 @@ local function applyHideParticles(enabled)
             hideVisualObject("hideparticles", object)
         end, "hideparticles")
     end
+    local function attachParticles(child)
+        if child.Name == "Particles" then hideFolder(child) end
+        if child.Name == "PlayerFlames" then clearChildrenLocally(child, "hideparticles") end
+        if child.Name == "Bees" and not State.performance.hidebees then
+            eachDescendant(child, function(object)
+                if PerformanceEffects[object.ClassName] then
+                    pcall(function() object:Destroy() end)
+                end
+            end, "hideparticles")
+        end
+    end
     local particles = workspace:FindFirstChild("Particles")
-    if particles then
-        hideFolder(particles)
-    else
-        watchPerformanceFeature("hideparticles", workspace.ChildAdded, function(child)
-            if child.Name == "Particles" then
-                hideFolder(child)
-            end
-        end)
-    end
-
-    local function clearFlames(folder)
-        clearChildrenLocally(folder, "hideparticles")
-    end
+    if particles then hideFolder(particles) end
     local flames = workspace:FindFirstChild("PlayerFlames")
-    if flames then
-        clearFlames(flames)
-    else
-        watchPerformanceFeature("hideparticles", workspace.ChildAdded, function(child)
-            if child.Name == "PlayerFlames" then
-                clearFlames(child)
-            end
-        end)
-    end
-
-    -- BubbleHop's original Hide Particles also removes bee-only visual effects,
-    -- while preserving bee models unless Hide Bees is enabled separately.
-    if not State.performance.hidebees then
-        local function removeBeeEffects(object)
+    if flames then clearChildrenLocally(flames, "hideparticles") end
+    local bees = workspace:FindFirstChild("Bees")
+    if bees and not State.performance.hidebees then
+        eachDescendant(bees, function(object)
             if PerformanceEffects[object.ClassName] then
-                pcall(function()
-                    object:Destroy()
-                end)
+                pcall(function() object:Destroy() end)
             end
-        end
-        local bees = workspace:FindFirstChild("Bees")
-        if bees then
-            for _, object in ipairs(bees:GetDescendants()) do
-                removeBeeEffects(object)
-            end
-            watchPerformanceFeature("hideparticles", bees.DescendantAdded, removeBeeEffects)
+        end, "hideparticles")
+    end
+    for _, folderName in ipairs({ "Collectibles", "TreasureCollectibles" }) do
+        local folder = workspace:FindFirstChild(folderName)
+        if folder then
+            eachDescendant(folder, function(object)
+                if PerformanceEffects[object.ClassName] then
+                    setPerformanceVisual("hideparticles", object, "Enabled", false)
+                end
+            end, "hideparticles")
         end
     end
+    watchPerformanceFeature("hideparticles", workspace.ChildAdded, attachParticles)
 end
 
-local DESTROY_WORKSPACE = {
-    "Amulets", "Shell Amulets", "Stickbug Amulets", "BallArrowFolder", "BoostBalls", "Campsite", "ClassicMinigame",
-    "Cubs", "Faces", "FieldDecos", "Frame", "Frogs", "Goo", "Paths", "Invisible Walls", "Leaderboards", "Territories",
-    "TheGamesEvent", "TheGames_WideBanners", "Bee Bear Hive", "Noob Bear", "OnettNPC", "Pro Bear", "Top Bear",
-    "BuckoAtHQ", "RileyAtHQ", "Honey", "Lion",
-}
-local DESTROY_DECORATIONS = {
-    "35ZoneCave", "BubbleWandChimney", "TreatBooth", "Coconut Field", "Pepper Patch", "Pine Tree", "SpiderCave",
-    "Petal Shop", "JumpGames", "PEggMaze",
-}
-local DECORATION_PATTERNS = { "Dandelion", "Clover", "Rose", "Sign", "Glider" }
-local MISC_DECORATIONS = { Bamboo = true, Bush = true, Mushroom = true }
+local function applyHideActors(enabled)
+    stopPerformanceWatchers("hideactors")
+    if not enabled then
+        return -- destroyed characters are not reconstructed until those players respawn
+    end
+    local function dropCharacter(character)
+        RunService.Heartbeat:Wait()
+        if character and character.Parent then
+            pcall(function() character:Destroy() end)
+        end
+    end
+    local function watchPlayer(other)
+        if other == Player then return end
+        if other.Character then task.spawn(dropCharacter, other.Character) end
+        watchPerformanceFeature("hideactors", other.CharacterAdded, dropCharacter)
+    end
+    for _, other in ipairs(Players:GetPlayers()) do
+        watchPlayer(other)
+    end
+    watchPerformanceFeature("hideactors", Players.PlayerAdded, watchPlayer)
+end
 
-local function destroyNamed(parent, name)
-    local object = parent and parent:FindFirstChild(name)
-    if object then
-        pcall(function()
-            object:Destroy()
+local function applyHideFlowers(enabled)
+    stopPerformanceWatchers("hidescenery")
+    if not enabled then return end
+    local folder = workspace:FindFirstChild("Flowers")
+    if folder then
+        pcall(function() folder:Destroy() end)
+    end
+    watchPerformanceFeature("hidescenery", workspace.ChildAdded, function(child)
+        if child.Name == "Flowers" then
+            pcall(function() child:Destroy() end)
+        end
+    end)
+end
+
+local function applyHideBalloons(enabled)
+    stopPerformanceWatchers("hideballoons")
+    if not enabled then return end
+    local function removeFieldBalloons(folder)
+        destroyNamed(folder, "FieldBalloons")
+        watchPerformanceFeature("hideballoons", folder.ChildAdded, function(child)
+            if child.Name == "FieldBalloons" then
+                pcall(function() child:Destroy() end)
+            end
         end)
-        return 1
     end
-    return 0
+    local balloons = workspace:FindFirstChild("Balloons")
+    if balloons then
+        removeFieldBalloons(balloons)
+    else
+        watchPerformanceFeature("hideballoons", workspace.ChildAdded, function(child)
+            if child.Name == "Balloons" then removeFieldBalloons(child) end
+        end)
+    end
 end
 
-local function destroyDecorations()
-    local count = 0
-    for _, name in ipairs(DESTROY_WORKSPACE) do
-        count += destroyNamed(workspace, name)
+local function keepMapObject(object, keepFolders)
+    for _, folder in ipairs(keepFolders) do
+        if object:IsDescendantOf(folder) then
+            return true
+        end
     end
-    count += destroyNamed(workspace:FindFirstChild("Map"), "Fences")
-    count += destroyNamed(workspace:FindFirstChild("HiveDeco"), "HiveModels")
+    local model = object:FindFirstAncestorOfClass("Model")
+    return model ~= nil and Players:GetPlayerFromCharacter(model) ~= nil
+end
 
-    local decorations = workspace:FindFirstChild("Decorations")
-    if decorations then
-        local misc = decorations:FindFirstChild("Misc")
-        for _, child in ipairs(misc and misc:GetChildren() or {}) do
-            if MISC_DECORATIONS[child.Name] or child.Name:find("Blue Flower", 1, true) then
-                pcall(function()
-                    child:Destroy()
+local function applyDestroyTextures(enabled)
+    if not enabled or State.performance.destroytextures then return end
+    State.performance.destroytextures = true
+    State.performanceSweep = (State.performanceSweep or 0) + 1
+    local sweep = State.performanceSweep
+    task.spawn(function()
+        local keepFolders = {}
+        for _, name in ipairs({ "Collectibles", "TreasureCollectibles", "Particles", "Toys", "Planters", "Sprouts", "Bees", "NPCBees", "Monsters", "Gadgets" }) do
+            local folder = workspace:FindFirstChild(name)
+            if folder then keepFolders[#keepFolders + 1] = folder end
+        end
+        local started, visited, removed = os.clock(), 0, 0
+        for _, object in ipairs(workspace:GetDescendants()) do
+            if visited % 25 == 0 and os.clock() - started >= 0.004 then
+                task.wait()
+                started = os.clock()
+                if not State.alive or State.performanceSweep ~= sweep then return end
+            end
+            visited += 1
+            if object.Parent and not keepMapObject(object, keepFolders) then
+                local ok = pcall(function()
+                    if object:IsA("BasePart") then
+                        if object.CollisionGroup == "BoostBallBarrier" then
+                            object:Destroy()
+                            removed += 1
+                        else
+                            object.Material = Enum.Material.Plastic
+                            object.Reflectance = 0
+                        end
+                    elseif object:IsA("Decal") or object:IsA("Texture") then
+                        object:Destroy()
+                        removed += 1
+                    elseif object:IsA("ParticleEmitter") and object.Name ~= "PuffshroomSpores" then
+                        object:Destroy()
+                        removed += 1
+                    end
                 end)
-                count += 1
+                if not ok then
+                    -- An unsupported property/class is ignored; the sweep continues.
+                end
             end
         end
-        for _, name in ipairs(DESTROY_DECORATIONS) do
-            count += destroyNamed(decorations, name)
-        end
-        for _, child in ipairs(decorations:GetChildren()) do
-            local name = child.Name
-            local matched = name == "ShopWord"
-            for _, pattern in ipairs(DECORATION_PATTERNS) do
-                matched = matched or name:find(pattern, 1, true) ~= nil
-            end
-            if matched then
-                pcall(function()
-                    child:Destroy()
-                end)
-                count += 1
-            end
-        end
-    end
+        addOutput(("Destroy Textures processed %d objects; removed %d visuals"):format(visited, removed))
+    end)
+end
 
-    for _, child in ipairs(workspace:GetChildren()) do
-        if child:IsA("BasePart") and child.CollisionGroup == "BoostBallBarrier" then
-            pcall(function()
-                child:Destroy()
-            end)
-            count += 1
+local function applyHide3D(enabled)
+    pcall(function()
+        RunService:Set3dRenderingEnabled(not enabled)
+    end)
+end
+
+local function applyHideGameUI(enabled)
+    stopPerformanceWatchers("hidegameui")
+    if not enabled then
+        restorePerformanceVisuals("hidegameui")
+        return
+    end
+    local gui = Player:FindFirstChild("PlayerGui")
+    local function hideGameGui(child)
+        if child.Name == "ScreenGui" and child ~= Gui then
+            setPerformanceVisual("hidegameui", child, "Enabled", false)
         end
     end
-    return count
+    hideGameGui(gui and gui:FindFirstChild("ScreenGui"))
+    if gui then
+        watchPerformanceFeature("hidegameui", gui.ChildAdded, hideGameGui)
+    end
 end
 
 local function applyPerformanceFeature(key, enabled)
@@ -3852,6 +4042,36 @@ local function applyPerformanceFeature(key, enabled)
             end
         end
         return
+    elseif key == "destroytextures" then
+        applyDestroyTextures(enabled)
+        return
+    elseif key == "hidescenery" then
+        if enabled and not State.performance.hidescenery then
+            State.performance.hidescenery = true
+            applyHideFlowers(true)
+            addOutput("Hide Flowers applied; rejoin restores them")
+        end
+        return
+    elseif key == "hideballoons" then
+        if enabled and not State.performance.hideballoons then
+            State.performance.hideballoons = true
+            applyHideBalloons(true)
+            addOutput("Destroy Balloons applied; rejoin restores them")
+        end
+        return
+    elseif key == "hidebees" then
+        if enabled and not State.performance.hidebees then
+            State.performance.hidebees = true
+            applyHideBees(true)
+        end
+        return
+    elseif key == "hideactors" then
+        if enabled and not State.performance.hideactors then
+            State.performance.hideactors = true
+            applyHideActors(true)
+            addOutput("Hide Other Players applied; their local characters return after rejoin/respawn")
+        end
+        return
     end
 
     State.performance[key] = enabled
@@ -3859,21 +4079,30 @@ local function applyPerformanceFeature(key, enabled)
         applyAntiLag(enabled)
     elseif key == "hidetokens" then
         applyHideTokens(enabled)
-    elseif key == "hidebees" then
-        applyHideBees(enabled)
+    elseif key == "honeytokens" then
+        if State.performance.hidetokens then
+            -- Rebuild the recorded visuals so tokens hidden under the previous mode
+            -- are restored before applying the new honey-only/all-token selection.
+            restorePerformanceVisuals("hidetokens")
+            applyHideTokens(true)
+        end
     elseif key == "hideparticles" then
         applyHideParticles(enabled)
+    elseif key == "hide3d" then
+        applyHide3D(enabled)
+    elseif key == "hidegameui" then
+        applyHideGameUI(enabled)
     end
     addOutput(key .. (enabled and " enabled" or " disabled"))
 end
 
 local function cleanupPerformance()
-    for key in pairs(PerformanceWatchers) do
-        stopPerformanceWatchers(key)
-    end
+    State.performanceSweep = (State.performanceSweep or 0) + 1
+    stopAllPerformanceWatchers()
     for key in pairs(PerformanceVisuals) do
         restorePerformanceVisuals(key)
     end
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
 end
 
 -- ============================================================================
@@ -4069,6 +4298,8 @@ RelayStatusLabel = label(RelayCard, RELAY_READY and "Room key loaded" or "Local-
 
 local quickNav = uiButton(Dashboard, "QuickNavigate", "Go To Assigned Spot", UDim2.new(0.5, -5, 0, 34), UDim2.fromOffset(0, 174), COLORS.accent)
 local quickCopy = uiButton(Dashboard, "QuickCopy", "Copy UserId", UDim2.new(0.5, -5, 0, 34), UDim2.new(0.5, 5, 0, 174), COLORS.surface2)
+PositionGateLabel = label(Dashboard, "POSITION GATE  •  Waiting for assigned spot", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 214), 10, COLORS.muted, true)
+OilStatusLabel = label(Dashboard, "OIL  •  Waiting for ON + position", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 233), 10, COLORS.muted, false)
 
 -- Navigation page
 local NavigationPage = Pages.Navigation
@@ -4087,17 +4318,22 @@ local PerformancePage = Pages.Performance
 label(PerformancePage, "CLIENT-SIDE VISUAL OPTIMIZATION", UDim2.new(1, 0, 0, 19), UDim2.fromOffset(0, 0), 10, COLORS.muted, true)
 label(PerformancePage, "Some cleanup is destructive until you rejoin the server.", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 18), 10, COLORS.muted, false)
 
-local function makePerformanceToggle(y, key, title, description, oneWay)
+local function makePerformanceToggle(index, key, title, description, oneWay)
+    local column = (index - 1) % 2
+    local rowIndex = math.floor((index - 1) / 2)
+    local x = column == 0 and UDim2.new(0, 0, 0, 0) or UDim2.new(0.5, 4, 0, 0)
     local row = make("Frame", PerformancePage, {
-        Position = UDim2.fromOffset(0, y),
-        Size = UDim2.new(1, 0, 0, 39),
+        Name = key .. "Row",
+        Position = UDim2.new(x.X.Scale, x.X.Offset, 0, 41 + rowIndex * 34),
+        Size = UDim2.new(0.5, -5, 0, 31),
         BackgroundColor3 = COLORS.surface,
         BorderSizePixel = 0,
     })
-    round(row, 7)
-    label(row, title, UDim2.new(1, -118, 0, 18), UDim2.fromOffset(10, 3), 11, COLORS.text, true)
-    label(row, description, UDim2.new(1, -118, 0, 15), UDim2.fromOffset(10, 20), 9, COLORS.muted, false)
-    local toggle = uiButton(row, key .. "Toggle", "OFF", UDim2.fromOffset(78, 27), UDim2.new(1, -88, 0.5, -13.5), COLORS.red)
+    round(row, 6)
+    label(row, title, UDim2.new(1, -70, 0, 15), UDim2.fromOffset(7, 1), 9, COLORS.text, true)
+    label(row, description, UDim2.new(1, -70, 0, 13), UDim2.fromOffset(7, 16), 7, COLORS.muted, false)
+    local toggle = uiButton(row, key .. "Toggle", "OFF", UDim2.fromOffset(58, 23), UDim2.new(1, -64, 0.5, -11.5), COLORS.red)
+    toggle.TextSize = 9
     local function refresh()
         local active = State.performance[key] == true
         toggle.Text = oneWay and active and "APPLIED" or (active and "ON" or "OFF")
@@ -4114,11 +4350,23 @@ local function makePerformanceToggle(y, key, title, description, oneWay)
     refresh()
 end
 
-makePerformanceToggle(42, "antialag", "Anti Lag", "Lower quality, shadows, fog, water and post effects", false)
-makePerformanceToggle(85, "hidetokens", "Hide Tokens", "Hide collectible visuals locally; restore when disabled", false)
-makePerformanceToggle(128, "hidebees", "Hide Bees", "Clear local bee models; newly spawned bees are also cleared", false)
-makePerformanceToggle(171, "hideparticles", "Hide Particles", "Hide particle visuals and clear player flame effects", false)
-makePerformanceToggle(214, "destroydecor", "Destroy Decorations", "Remove the original BubbleHop decoration list until rejoin", true)
+local PerformanceOptions = {
+    { "antialag", "Anti Lag", "Quality, lighting, water and post FX", false },
+    { "hidetokens", "Hide Tokens", "Hide token visuals locally", false },
+    { "honeytokens", "Honey Tokens Only", "Limit Hide Tokens to honey", false },
+    { "hideparticles", "Hide Particles", "Hide particle and flame effects", true },
+    { "hidebees", "Hide Bees", "Clear local bee models", true },
+    { "hideactors", "Hide Other Players", "Remove other local characters", true },
+    { "hidescenery", "Hide Flowers", "Remove the Flowers folder", true },
+    { "hideballoons", "Destroy Balloons", "Remove field balloon models", true },
+    { "destroytextures", "Destroy Textures", "Flatten map textures and materials", true },
+    { "destroydecor", "Destroy Decorations", "Remove original BubbleHop decor list", true },
+    { "hide3d", "Disable 3D", "Turn off 3D rendering", false },
+    { "hidegameui", "Hide BSS UI", "Hide the game's ScreenGui", false },
+}
+for index, option in ipairs(PerformanceOptions) do
+    makePerformanceToggle(index, option[1], option[2], option[3], option[4])
+end
 
 -- Settings page
 local SettingsPage = Pages.Settings
@@ -4127,7 +4375,7 @@ label(SettingsPage, Player.Name .. "  /  " .. tostring(Player.UserId), UDim2.new
 label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 66), 10, COLORS.muted, true)
 label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 40), UDim2.fromOffset(0, 85), 11, RELAY_READY and COLORS.green or COLORS.muted, false)
 label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 133), 10, COLORS.muted, true)
-label(SettingsPage, "Gumdrops interval: 2010 ms     •     Relay heartbeat: 35 s", UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 152), 11, COLORS.text, false)
+label(SettingsPage, "Gumdrops: 2010 ms   •   Oil: 10 minutes   •   Relay heartbeat: 35 s", UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 152), 11, COLORS.text, false)
 
 -- Persistent compact output panel
 local OutputCard = make("Frame", Main, {
@@ -4271,6 +4519,90 @@ local CharacterAddedConnection = Player.CharacterAdded:Connect(function(characte
     end)
 end)
 
+-- Position gate monitor: both consumables are restricted to the assigned X/Z spot.
+task.spawn(function()
+    while State.alive do
+        local nowAtPosition = isPlayerAtAssignedPosition()
+        if nowAtPosition ~= State.inPosition then
+            State.inPosition = nowAtPosition
+            if nowAtPosition then
+                addOutput("Assigned spot reached; consumables unlocked")
+            else
+                addOutput("Outside assigned spot; Gumdrops and Oil paused")
+            end
+        end
+        if PositionGateLabel and PositionGateLabel.Parent then
+            PositionGateLabel.Text = State.inPosition
+                and "POSITION GATE  •  IN POSITION — consumables enabled"
+                or "POSITION GATE  •  OUTSIDE SPOT — consumables paused"
+            PositionGateLabel.TextColor3 = State.inPosition and COLORS.green or COLORS.muted
+        end
+        if OilStatusLabel and OilStatusLabel.Parent then
+            if not State.running then
+                OilStatusLabel.Text = "OIL  •  OFF — waiting for Gumdrops ON"
+            elseif not State.inPosition then
+                OilStatusLabel.Text = "OIL  •  Paused until assigned position"
+            elseif type(State.oilCountdown) == "number" then
+                OilStatusLabel.Text = ("OIL  •  next check in %d:%02d"):format(
+                    math.floor(math.max(0, State.oilCountdown) / 60),
+                    math.floor(math.max(0, State.oilCountdown) % 60)
+                )
+            else
+                OilStatusLabel.Text = "OIL  •  Checking current buff"
+            end
+            OilStatusLabel.TextColor3 = State.running and State.inPosition and COLORS.green or COLORS.muted
+        end
+        task.wait(0.25)
+    end
+end)
+
+-- Oil shares the Gumdrops ON/OFF state, but has its own 10-minute cadence.
+-- Its countdown advances only while ON and physically at the assigned position.
+-- When possible, BuffTile is queried first so an already-active Oil buff is not wasted.
+task.spawn(function()
+    local lastClock = os.clock()
+    local wasEligible = false
+    while State.alive do
+        local now = os.clock()
+        local eligible = State.running and State.inPosition
+            and isPlayerAtAssignedPosition and isPlayerAtAssignedPosition() and Event ~= nil
+        if eligible then
+            if not wasEligible or State.oilSyncNeeded then
+                local remaining = getOilBuffRemaining()
+                if remaining ~= nil then
+                    State.oilCountdown = remaining
+                elseif State.oilCountdown == nil then
+                    State.oilCountdown = 0
+                end
+                State.oilSyncNeeded = false
+            else
+                State.oilCountdown = (State.oilCountdown or 0) - math.max(0, now - lastClock)
+            end
+
+            if (State.oilCountdown or 0) <= 0 then
+                local remaining = getOilBuffRemaining()
+                if remaining ~= nil and remaining > 1 then
+                    State.oilCountdown = remaining
+                else
+                    local ok, err = pcall(function()
+                        Event:FireServer({ Name = "Oil" })
+                    end)
+                    if ok then
+                        State.oilCountdown = OIL_SECONDS
+                        addOutput("Oil activation sent (10-minute timer started)")
+                    else
+                        State.oilCountdown = 15
+                        addOutput("Oil activation failed; retrying in 15 s: " .. tostring(err):sub(1, 60))
+                    end
+                end
+            end
+        end
+        wasEligible = eligible
+        lastClock = now
+        task.wait(0.5)
+    end
+end)
+
 -- Relay listener: long-polls the shared room so all clients respond to one toggle.
 local function handleEnvelope(envelope)
     if type(envelope) ~= "table"
@@ -4394,6 +4726,7 @@ State.shutdown = function()
     State.alive = false
     cleanupPerformance()
     State.running = false
+    State.inPosition = false
     State.loopVersion += 1
     State.navigationGeneration += 1
     if CharacterAddedConnection then
@@ -4414,5 +4747,5 @@ State.shutdown = function()
 end
 
 -- Initial positioning starts as soon as the UI and navigation controls are ready.
-addOutput("UI ready; starting hive and spot navigation")
+addOutput("UI ready; consumables require Gumdrops ON and assigned position")
 scheduleNavigation("startup")
