@@ -20,6 +20,7 @@ if not Player then
     return
 end
 local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
 
 -- Per-account performance config. The executor file is created on first run,
 -- then updated whenever a performance option changes and loaded on every rejoin.
@@ -149,6 +150,11 @@ local ARRIVAL_RADIUS = 1.0
 local WAYPOINT_RADIUS = 2.25
 local NAV_RETRIES = 3
 local STUCK_SECONDS = 2.0
+local RECOVERY_RADIUS = 1.75
+local RECOVERY_HEIGHT_TOLERANCE = 8.0
+local RECOVERY_CONFIRM_SECONDS = 1.75
+local RECOVERY_RETRY_SECONDS = 5.0
+local AUTO_REJOIN_ENABLED = true
 
 -- Uses the room key already set by your BubbleHop/Searcher environment.
 -- If that environment is not loaded, set getgenv().room_key to the same key on every account.
@@ -177,6 +183,8 @@ if type(previous) == "table" and type(previous.shutdown) == "function" then
     pcall(previous.shutdown)
 end
 
+local SPRINKLER_MARKER_KEY = "GumdropsRelay_SprinklerUsed_" .. tostring(Player.UserId) .. "_" .. tostring(game.JobId)
+
 local State = {
     alive = true,
     running = false,
@@ -187,6 +195,17 @@ local State = {
     shortPollUntil = 0,
     gui = nil,
     navigationGeneration = 0,
+    navigationBusy = false,
+    positionEstablished = false,
+    recoveryOutsideSince = nil,
+    recoveryLastAttempt = 0,
+    sprinklerUsed = Env[SPRINKLER_MARKER_KEY] == true,
+    rejoinLoopActive = false,
+    rejoinAttemptInFlight = false,
+    rejoinAttemptAt = 0,
+    rejoinPromptConnection = nil,
+    teleportInitFailedConnection = nil,
+    playerTeleportConnection = nil,
     outputLines = {},
     relayOnline = false,
     inPosition = false,
@@ -235,6 +254,92 @@ local function addOutput(message)
         OutputLabel.Text = table.concat(State.outputLines, "\n")
     end
 end
+
+-- Best-effort reconnect: Roblox displays an ErrorPrompt after many disconnects.
+-- The executor must auto-execute this script after joining for the automation to resume.
+local function requestAutoRejoin(reason)
+    if not AUTO_REJOIN_ENABLED or not State.alive or State.rejoinLoopActive then
+        return
+    end
+
+    State.rejoinLoopActive = true
+    addOutput("Connection error detected; auto-rejoin started")
+    warn("Gumdrops Relay: auto-rejoin triggered by " .. tostring(reason))
+
+    task.spawn(function()
+        task.wait(2)
+        while State.alive and Player.Parent and State.rejoinLoopActive do
+            local now = os.clock()
+            if not State.rejoinAttemptInFlight
+                or now - State.rejoinAttemptAt >= 25 then
+                State.rejoinAttemptInFlight = true
+                State.rejoinAttemptAt = now
+
+                local ok, err = pcall(function()
+                    TeleportService:Teleport(game.PlaceId, Player)
+                end)
+
+                if ok then
+                    addOutput("Rejoin request sent; waiting for Roblox")
+                else
+                    State.rejoinAttemptInFlight = false
+                    warn("Gumdrops Relay: rejoin attempt failed: " .. tostring(err))
+                    addOutput("Rejoin request failed; retrying")
+                end
+            end
+            task.wait(3)
+        end
+    end)
+end
+
+State.teleportInitFailedConnection = TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, errorMessage)
+    if failedPlayer == Player and State.rejoinLoopActive then
+        State.rejoinAttemptInFlight = false
+        addOutput("Teleport failed; auto-rejoin will retry")
+        warn("Gumdrops Relay: teleport failed: " .. tostring(result) .. " " .. tostring(errorMessage))
+    end
+end)
+
+State.playerTeleportConnection = Player.OnTeleport:Connect(function(teleportState)
+    if not State.rejoinLoopActive then
+        return
+    end
+    if teleportState == Enum.TeleportState.Started then
+        State.rejoinAttemptInFlight = true
+        State.rejoinAttemptAt = os.clock()
+    elseif teleportState == Enum.TeleportState.Failed then
+        State.rejoinAttemptInFlight = false
+        addOutput("Roblox teleport failed; retrying rejoin")
+    elseif teleportState == Enum.TeleportState.Completed then
+        State.rejoinLoopActive = false
+    end
+end)
+
+task.spawn(function()
+    local connected = pcall(function()
+        local coreGui = game:GetService("CoreGui")
+        local promptGui = coreGui:WaitForChild("RobloxPromptGui", 20)
+        local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 20)
+        if not overlay then
+            return
+        end
+
+        local function inspectPrompt(child)
+            if child and child.Name == "ErrorPrompt" then
+                requestAutoRejoin("Roblox ErrorPrompt")
+            end
+        end
+
+        State.rejoinPromptConnection = overlay.ChildAdded:Connect(inspectPrompt)
+        for _, child in ipairs(overlay:GetChildren()) do
+            inspectPrompt(child)
+        end
+    end)
+    if not connected and State.alive then
+        addOutput("Auto-rejoin prompt detection unavailable in this executor")
+    end
+end)
+
 Env.GumdropsRelay = State
 
 local function topicFor(room)
@@ -317,7 +422,30 @@ end
 local eventsFolder = ReplicatedStorage:WaitForChild("Events", 15)
 local Event = eventsFolder and eventsFolder:WaitForChild("PlayerActivesCommand", 15)
 if not Event then
-    warn("Gumdrops Relay: PlayerActivesCommand was not found; navigation can still run, but Gumdrops activation is unavailable.")
+    warn("Gumdrops Relay: PlayerActivesCommand was not found; navigation can still run, but active-item commands are unavailable.")
+end
+
+local function useSprinklerBuilderOnce()
+    if State.sprinklerUsed or Env[SPRINKLER_MARKER_KEY] == true then
+        State.sprinklerUsed = true
+        return
+    end
+    if not Event then
+        addOutput("Sprinkler Builder skipped: PlayerActivesCommand unavailable")
+        return
+    end
+
+    local ok, err = pcall(function()
+        Event:FireServer({ Name = "Sprinkler Builder" })
+    end)
+    if ok then
+        State.sprinklerUsed = true
+        Env[SPRINKLER_MARKER_KEY] = true
+        addOutput("Sprinkler Builder activation sent (once this server)")
+    else
+        warn("Gumdrops Relay: Sprinkler Builder activation failed: " .. tostring(err))
+        addOutput("Sprinkler Builder failed; it can retry on the next arrival")
+    end
 end
 
 local function setRunning(enabled, runId, startAt)
@@ -4526,10 +4654,11 @@ label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 47), 10
 label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 32), UDim2.fromOffset(0, 64), 10, RELAY_READY and COLORS.green or COLORS.muted, false)
 label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 100), 10, COLORS.muted, true)
 label(SettingsPage, "Gumdrops: 2010 ms  •  Oil: 10 min  •  Heartbeat: 35 s", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 117), 10, COLORS.text, false)
-label(SettingsPage, "PERFORMANCE CONFIG  •  AUTO-SAVED PER USERID", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 143), 10, COLORS.muted, true)
+label(SettingsPage, "Sprinkler: once on arrival  •  Recovery: auto  •  Rejoin: best effort", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 135), 9, COLORS.text, false)
+label(SettingsPage, "PERFORMANCE CONFIG  •  AUTO-SAVED PER USERID", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 153), 10, COLORS.muted, true)
 local ConfigInput = make("TextBox", SettingsPage, {
     Name = "PerformanceConfigText",
-    Position = UDim2.fromOffset(0, 162),
+    Position = UDim2.fromOffset(0, 171),
     Size = UDim2.new(1, 0, 0, 28),
     BackgroundColor3 = COLORS.surface,
     BorderSizePixel = 0,
@@ -4543,11 +4672,11 @@ local ConfigInput = make("TextBox", SettingsPage, {
     TextXAlignment = Enum.TextXAlignment.Left,
 })
 round(ConfigInput, 6)
-local CopyConfigButton = uiButton(SettingsPage, "CopyPerformanceConfig", "COPY CONFIG", UDim2.new(0.5, -4, 0, 28), UDim2.fromOffset(0, 197), COLORS.accent)
-local LoadConfigButton = uiButton(SettingsPage, "LoadPerformanceConfig", "PASTE / LOAD", UDim2.new(0.5, -4, 0, 28), UDim2.new(0.5, 4, 0, 197), COLORS.surface2)
+local CopyConfigButton = uiButton(SettingsPage, "CopyPerformanceConfig", "COPY CONFIG", UDim2.new(0.5, -4, 0, 28), UDim2.fromOffset(0, 203), COLORS.accent)
+local LoadConfigButton = uiButton(SettingsPage, "LoadPerformanceConfig", "PASTE / LOAD", UDim2.new(0.5, -4, 0, 28), UDim2.new(0.5, 4, 0, 203), COLORS.surface2)
 ConfigStatusLabel = label(SettingsPage,
     CONFIG_LOADED_OK and "Saved config loaded; changes save automatically" or "Config file unavailable; check executor file APIs",
-    UDim2.new(1, 0, 0, 17), UDim2.fromOffset(0, 229), 9,
+    UDim2.new(1, 0, 0, 17), UDim2.fromOffset(0, 234), 9,
     CONFIG_LOADED_OK and COLORS.green or COLORS.muted, false)
 
 local function performanceConfigText()
@@ -4697,8 +4826,10 @@ else
     addOutput("Relay room key loaded")
 end
 
-local function runNavigation()
+local function runNavigation(skipHive)
+    skipHive = (skipHive == true)
     tpButton.Text = "Re-routing..."
+    State.navigationBusy = true
     State.navigationGeneration += 1
     local gen = State.navigationGeneration
     task.spawn(function()
@@ -4710,7 +4841,7 @@ local function runNavigation()
             end
             local target = getAssignedPosition()
             if target then
-                if shouldClaimHive() then
+                if not skipHive and shouldClaimHive() then
                     local hive = claimOrFindOwnHive(gen, character)
                     if not navigationActive(gen, character) then
                         return
@@ -4719,6 +4850,8 @@ local function runNavigation()
                     if platform and platform:IsA("BasePart") then
                         navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
                     end
+                elseif skipHive then
+                    addOutput("Recovery navigation: skipping hive claim")
                 else
                     addOutput("Hive claiming disabled for this account; going directly to coordinates")
                 end
@@ -4728,12 +4861,20 @@ local function runNavigation()
                 end
                 local reached = navigateTo(target, gen, character, "Walking to assigned spot")
                 setNavigationStatus(reached and "At assigned spot" or "Could not reach spot")
+                if reached then
+                    State.positionEstablished = true
+                    State.recoveryOutsideSince = nil
+                    useSprinklerBuilderOnce()
+                end
             else
                 setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
             end
         end)
         if not ok then
             setNavigationStatus("ERROR: " .. tostring(err):sub(1, 90))
+        end
+        if State.navigationGeneration == gen then
+            State.navigationBusy = false
         end
         if tpButton and tpButton.Parent then
             tpButton.Text = "Re-route to Spot"
@@ -4744,11 +4885,11 @@ end
 quickNav.Activated:Connect(runNavigation)
 tpButton.Activated:Connect(runNavigation)
 
-local function scheduleNavigation(reason)
+local function scheduleNavigation(reason, skipHive)
     if reason == "respawn" then
-        addOutput("Character respawned; re-running navigation")
+        addOutput("Character respawned; returning directly to assigned coordinates")
     end
-    runNavigation()
+    runNavigation(skipHive == true)
 end
 
 local function copyAccountId()
@@ -4770,7 +4911,7 @@ local CharacterAddedConnection = Player.CharacterAdded:Connect(function(characte
         character:WaitForChild("HumanoidRootPart", 20)
         if State.alive and Player.Character == character then
             task.wait(0.4)
-            scheduleNavigation("respawn")
+            scheduleNavigation("respawn", true)
         end
     end)
 end)
@@ -4779,6 +4920,39 @@ end)
 task.spawn(function()
     while State.alive do
         local nowAtPosition = isPlayerAtAssignedPosition()
+
+        -- Once the destination has been reached, correct physics knockback/drifting
+        -- without trying to claim a hive again. A short debounce avoids reacting to
+        -- one-frame physics jitter; vertical falls are also detected.
+        if State.positionEstablished and not State.navigationBusy then
+            local target = getAssignedPosition()
+            local character = Player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if target and humanoid and humanoid.Health > 0 and root then
+                local horizontalDistance = flatOffset(root.Position, target).Magnitude
+                local verticalDistance = math.abs(root.Position.Y - target.Y)
+                local displaced = horizontalDistance > RECOVERY_RADIUS
+                    or verticalDistance > RECOVERY_HEIGHT_TOLERANCE
+                if displaced then
+                    State.recoveryOutsideSince = State.recoveryOutsideSince or os.clock()
+                    if os.clock() - State.recoveryOutsideSince >= RECOVERY_CONFIRM_SECONDS
+                        and os.clock() - State.recoveryLastAttempt >= RECOVERY_RETRY_SECONDS then
+                        State.recoveryLastAttempt = os.clock()
+                        State.recoveryOutsideSince = nil
+                        addOutput("Unexpected movement detected; returning to assigned spot")
+                        runNavigation(true)
+                    end
+                else
+                    State.recoveryOutsideSince = nil
+                end
+            else
+                State.recoveryOutsideSince = nil
+            end
+        else
+            State.recoveryOutsideSince = nil
+        end
+
         if nowAtPosition ~= State.inPosition then
             State.inPosition = nowAtPosition
             if nowAtPosition then
@@ -4985,6 +5159,23 @@ State.shutdown = function()
     State.inPosition = false
     State.loopVersion += 1
     State.navigationGeneration += 1
+    State.navigationBusy = false
+    State.rejoinLoopActive = false
+    if State.rejoinPromptConnection then
+        pcall(function()
+            State.rejoinPromptConnection:Disconnect()
+        end)
+    end
+    if State.teleportInitFailedConnection then
+        pcall(function()
+            State.teleportInitFailedConnection:Disconnect()
+        end)
+    end
+    if State.playerTeleportConnection then
+        pcall(function()
+            State.playerTeleportConnection:Disconnect()
+        end)
+    end
     if CharacterAddedConnection then
         pcall(function()
             CharacterAddedConnection:Disconnect()
