@@ -158,7 +158,7 @@ local AUTO_REJOIN_ENABLED = true
 
 -- Uses the room key already set by your BubbleHop/Searcher environment.
 -- If that environment is not loaded, set getgenv().room_key to the same key on every account.
-local ROOM_KEY = "12345"
+local ROOM_KEY = "1234"
 local RELAY_READY = type(ROOM_KEY) == "string"
     and ROOM_KEY ~= ""
     and ROOM_KEY ~= "PASTE_MAIN_ROOM_KEY"
@@ -167,8 +167,8 @@ local RELAY_READY = type(ROOM_KEY) == "string"
 local CLIENT_KEY = "d4cc699732f9386de040210884beeec0f9cf54c44e421e39b351fa8c0da7abf0"
 local RELAY = "https://relay.bubblevichop.party"
 local INTERVAL_MS = 2010
-local HEARTBEAT_SECONDS = 35
-local LONG_POLL_SECONDS = 20
+local HEARTBEAT_SECONDS = 15
+local RELAY_POLL_SECONDS = 1.5
 local Request = request or http_request or (syn and syn.request) or (http and http.request)
 if not Request then
     RELAY_READY = false
@@ -182,8 +182,6 @@ local previous = Env.GumdropsRelay
 if type(previous) == "table" and type(previous.shutdown) == "function" then
     pcall(previous.shutdown)
 end
-
-local SPRINKLER_MARKER_KEY = "GumdropsRelay_SprinklerUsed_" .. tostring(Player.UserId) .. "_" .. tostring(game.JobId)
 
 local State = {
     alive = true,
@@ -199,7 +197,6 @@ local State = {
     positionEstablished = false,
     recoveryOutsideSince = nil,
     recoveryLastAttempt = 0,
-    sprinklerUsed = Env[SPRINKLER_MARKER_KEY] == true,
     rejoinLoopActive = false,
     rejoinAttemptInFlight = false,
     rejoinAttemptAt = 0,
@@ -208,6 +205,11 @@ local State = {
     playerTeleportConnection = nil,
     outputLines = {},
     relayOnline = false,
+    relaySawRemoteState = false,
+    relaySynced = false,
+    relaySyncStartedAt = os.clock(),
+    relayLastHeartbeat = 0,
+    relayUserChanged = false,
     inPosition = false,
     oilCountdown = nil,
     oilLastClock = nil,
@@ -396,13 +398,16 @@ local function relayRequest(path, payload, timeout, attempts)
         return nil, "room key is unavailable"
     end
 
+    local headers = {
+        ["X-BubbleHop-Client"] = CLIENT_KEY,
+    }
+    if payload then
+        headers["Content-Type"] = "text/plain"
+    end
     local options = {
         Url = RELAY .. path,
         Method = payload and "POST" or "GET",
-        Headers = {
-            ["Content-Type"] = "text/plain",
-            ["X-BubbleHop-Client"] = CLIENT_KEY,
-        },
+        Headers = headers,
         Body = payload and Http:JSONEncode(payload) or nil,
     }
 
@@ -455,11 +460,7 @@ if not Event then
     warn("Gumdrops Relay: PlayerActivesCommand was not found; navigation can still run, but active-item commands are unavailable.")
 end
 
-local function useSprinklerBuilderOnce()
-    if State.sprinklerUsed or Env[SPRINKLER_MARKER_KEY] == true then
-        State.sprinklerUsed = true
-        return
-    end
+local function useSprinklerBuilder()
     if not Event then
         addOutput("Sprinkler Builder skipped: PlayerActivesCommand unavailable")
         return
@@ -469,9 +470,7 @@ local function useSprinklerBuilderOnce()
         Event:FireServer({ Name = "Sprinkler Builder" })
     end)
     if ok then
-        State.sprinklerUsed = true
-        Env[SPRINKLER_MARKER_KEY] = true
-        addOutput("Sprinkler Builder activation sent (once this server)")
+        addOutput("Sprinkler Builder activation sent after arrival")
     else
         warn("Gumdrops Relay: Sprinkler Builder activation failed: " .. tostring(err))
         addOutput("Sprinkler Builder failed; it can retry on the next arrival")
@@ -560,8 +559,36 @@ local function newRunId()
     return Http:GenerateGUID(false)
 end
 
+local function presencePayload(enabled)
+    return {
+        t = "here",
+        name = Player.Name,
+        role = "Alt",
+        mode = enabled and "vichop" or "sprouts",
+        job = game.JobId,
+    }
+end
+
+local function publishSharedState(enabled, context)
+    local ok, code, body, requestError = publish(presencePayload(enabled))
+    if not ok then
+        local detail = code and ("HTTP " .. tostring(code)) or tostring(requestError or "no response")
+        if body ~= "" then
+            detail ..= " - " .. body:gsub("[%r%n]+", " "):sub(1, 100)
+        end
+        warn("Gumdrops Relay: " .. tostring(context or "state publish") .. " failed: " .. detail)
+        addOutput("Relay publish failed: " .. detail:sub(1, 115))
+        return false
+    end
+    if context == "toggle" then
+        addOutput("Shared Gumdrops state sent to relay")
+    end
+    return true
+end
+
 local function toggleFromButton()
     local desired = not State.running
+    State.relayUserChanged = true
     local runId = newRunId()
     local startAt = desired and (DateTime.now().UnixTimestampMillis + 3000) or nil
 
@@ -569,25 +596,7 @@ local function toggleFromButton()
 
     if RELAY_READY then
         task.spawn(function()
-            local ok, code, body, requestError = publish({
-                t = "gumdrops-control",
-                kind = "state",
-                enabled = desired,
-                runId = runId,
-                startAt = startAt,
-                by = Player.UserId,
-                sent = DateTime.now().UnixTimestampMillis,
-            })
-            if not ok then
-                local detail = code and ("HTTP " .. tostring(code)) or tostring(requestError or "no response")
-                if body ~= "" then
-                    detail ..= " - " .. body:gsub("[%r%n]+", " "):sub(1, 100)
-                end
-                warn("Gumdrops Relay: publish failed after retry: " .. detail)
-                addOutput("Relay publish failed: " .. detail:sub(1, 115))
-            else
-                addOutput("Relay command sent to shared room")
-            end
+            publishSharedState(desired, "toggle")
         end)
     end
 end
@@ -4687,7 +4696,7 @@ label(SettingsPage, Player.Name .. "  /  " .. tostring(Player.UserId), UDim2.new
 label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 47), 10, COLORS.muted, true)
 label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 32), UDim2.fromOffset(0, 64), 10, RELAY_READY and COLORS.green or COLORS.muted, false)
 label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 100), 10, COLORS.muted, true)
-label(SettingsPage, "Gumdrops: 2010 ms  •  Oil: 10 min  •  Heartbeat: 35 s", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 117), 10, COLORS.text, false)
+label(SettingsPage, "Gumdrops: 2010 ms  •  Oil: 10 min  •  Heartbeat: 15 s", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 117), 10, COLORS.text, false)
 label(SettingsPage, "Sprinkler: once on arrival  •  Recovery: auto  •  Rejoin: best effort", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 135), 9, COLORS.text, false)
 label(SettingsPage, "PERFORMANCE CONFIG  •  AUTO-SAVED PER USERID", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 153), 10, COLORS.muted, true)
 local ConfigInput = make("TextBox", SettingsPage, {
@@ -4898,7 +4907,7 @@ local function runNavigation(skipHive)
                 if reached then
                     State.positionEstablished = true
                     State.recoveryOutsideSince = nil
-                    useSprinklerBuilderOnce()
+                    useSprinklerBuilder()
                 end
             else
                 setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
@@ -5067,7 +5076,7 @@ task.spawn(function()
     end
 end)
 
--- Relay listener: long-polls the shared room so all clients respond to one toggle.
+-- Relay listener: use the exact `here` message format proven by GumdropsRelay_Debug_1234.
 local function handleEnvelope(envelope)
     if type(envelope) ~= "table"
         or (envelope.event ~= nil and envelope.event ~= "message")
@@ -5077,39 +5086,41 @@ local function handleEnvelope(envelope)
     end
 
     local decoded, message = pcall(Http.JSONDecode, Http, envelope.message)
-    if not decoded or type(message) ~= "table" or message.t ~= "gumdrops-control" then
+    if not decoded or type(message) ~= "table" or message.t ~= "here" then
+        return
+    end
+    if message.name == Player.Name or message.role ~= "Alt" then
         return
     end
 
-    if message.kind == "state" and type(message.enabled) == "boolean" then
-        setRunning(message.enabled, message.runId, message.startAt)
-        if tostring(message.by or "") ~= tostring(Player.UserId) then
-            addOutput("Shared Gumdrops state received: " .. (message.enabled and "ON" or "OFF"))
-        end
-    elseif message.kind == "heartbeat" and type(message.runId) == "string" then
-        if State.runId == nil then
-            setRunning(true, message.runId, message.startAt)
-            addOutput("Synced Gumdrops state from an active account")
-        end
+    local enabled
+    if message.mode == "vichop" then
+        enabled = true
+    elseif message.mode == "sprouts" then
+        enabled = false
+    else
+        return
+    end
+
+    State.relaySawRemoteState = true
+    State.relaySynced = true
+    if State.running ~= enabled then
+        setRunning(enabled, nil, nil)
+        addOutput("Shared Gumdrops state received: " .. (enabled and "ON" or "OFF"))
+    end
+    if RelayStatusLabel and RelayStatusLabel.Parent then
+        RelayStatusLabel.Text = "Connected; synced from " .. tostring(message.name)
+        RelayStatusLabel.TextColor3 = COLORS.green
     end
 end
 
 local function pollOnce()
-    local useLongPoll = os.clock() >= State.shortPollUntil
     local since = Http:UrlEncode(State.cursor or "2m")
     local path = "/" .. TOPIC .. "/json?poll=1&since=" .. since
-    if useLongPoll then
-        path ..= "&wait=" .. tostring(LONG_POLL_SECONDS)
-    end
-
-    local response = relayRequest(path, nil, useLongPoll and (LONG_POLL_SECONDS + 4) or 6)
+    local response = relayRequest(path, nil, 6)
     local code = responseCode(response)
 
-    if useLongPoll and (not response or code == 400 or code == 422) then
-        State.shortPollUntil = os.clock() + 60
-        return false, false
-    end
-    if code ~= 200 or type(response.Body) ~= "string" then
+    if code ~= 200 or type(response and response.Body) ~= "string" then
         if State.relayOnline then
             State.relayOnline = false
             if RelayStatusLabel and RelayStatusLabel.Parent then
@@ -5118,8 +5129,9 @@ local function pollOnce()
             end
             addOutput("Relay connection lost; retrying")
         end
-        return false, false
+        return false
     end
+
     if not State.relayOnline then
         State.relayOnline = true
         if RelayStatusLabel and RelayStatusLabel.Parent then
@@ -5127,14 +5139,6 @@ local function pollOnce()
             RelayStatusLabel.TextColor3 = COLORS.green
         end
         addOutput("Relay connected")
-    end
-
-    local longPollHeader = false
-    for key, value in pairs(type(response.Headers) == "table" and response.Headers or {}) do
-        if type(key) == "string" and key:lower() == "x-bubblehop-long-poll" and tostring(value) == "1" then
-            longPollHeader = true
-            break
-        end
     end
 
     local lineCount = 0
@@ -5149,43 +5153,42 @@ local function pollOnce()
             handleEnvelope(envelope)
         end
     end
-
-    return true, longPollHeader
+    return true
 end
 
 if RELAY_READY then
+    -- Keep the same simple polling cadence as the working relay diagnostic.
     task.spawn(function()
         while State.alive do
-            local ok, usedLongPoll = pollOnce()
-            if not State.alive then
-                break
-            end
-            if not ok then
-                task.wait(2)
-            elseif usedLongPoll then
-                task.wait(0.25)
-            else
-                task.wait(1)
-            end
+            local ok = pollOnce()
+            task.wait(ok and RELAY_POLL_SECONDS or 2)
         end
     end)
 
+    -- Wait briefly for another alt's current state before publishing this account's
+    -- initial state. Then send a presence heartbeat even while Gumdrops is OFF so
+    -- newly joined accounts can discover the current shared ON/OFF setting.
     task.spawn(function()
         while State.alive do
-            task.wait(HEARTBEAT_SECONDS)
-            if State.alive and State.running and type(State.runId) == "string" then
-                local heartbeatRunId = State.runId
+            local now = os.clock()
+            if not State.relaySynced and now - State.relaySyncStartedAt >= 3 then
+                State.relaySynced = true
+                if not State.relaySawRemoteState then
+                    State.relayLastHeartbeat = now
+                    task.spawn(function()
+                        publishSharedState(State.running, "initial sync")
+                    end)
+                end
+            end
+
+            if State.relaySynced and now - State.relayLastHeartbeat >= HEARTBEAT_SECONDS then
+                State.relayLastHeartbeat = now
+                local currentState = State.running
                 task.spawn(function()
-                    publish({
-                        t = "gumdrops-control",
-                        kind = "heartbeat",
-                        runId = heartbeatRunId,
-                        startAt = State.startAt,
-                        by = Player.UserId,
-                        sent = DateTime.now().UnixTimestampMillis,
-                    })
+                    publishSharedState(currentState, "heartbeat")
                 end)
             end
+            task.wait(0.5)
         end
     end)
 end
