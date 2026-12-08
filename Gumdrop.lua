@@ -360,7 +360,7 @@ local TOPIC = RELAY_READY and topicFor(ROOM_KEY) or nil
 
 local function httpCall(options, timeout)
     if not RELAY_READY or not Request then
-        return nil
+        return nil, "HTTP request function unavailable"
     end
     local completed, succeeded, response = false, false, nil
     task.spawn(function()
@@ -373,8 +373,14 @@ local function httpCall(options, timeout)
         task.wait(0.05)
     end
 
-    if not completed or not succeeded or type(response) ~= "table" then
-        return nil
+    if not completed then
+        return nil, "request timed out"
+    end
+    if not succeeded then
+        return nil, tostring(response)
+    end
+    if type(response) ~= "table" then
+        return nil, "executor returned an invalid HTTP response"
     end
     return response
 end
@@ -383,11 +389,14 @@ local function responseCode(response)
     return response and tonumber(response.StatusCode or response.Status)
 end
 
-local function relayRequest(path, payload, timeout)
+-- Mirror the original BubbleHop relay behaviour: retry once for transport failures
+-- and server errors, but do not retry permanent client errors or rate limits.
+local function relayRequest(path, payload, timeout, attempts)
     if not RELAY_READY then
-        return nil
+        return nil, "room key is unavailable"
     end
-    return httpCall({
+
+    local options = {
         Url = RELAY .. path,
         Method = payload and "POST" or "GET",
         Headers = {
@@ -395,16 +404,37 @@ local function relayRequest(path, payload, timeout)
             ["X-BubbleHop-Client"] = CLIENT_KEY,
         },
         Body = payload and Http:JSONEncode(payload) or nil,
-    }, timeout or 6)
+    }
+
+    local limit = math.clamp(math.floor(tonumber(attempts) or 1), 1, 2)
+    local lastResponse, lastError
+    for attempt = 1, limit do
+        local response, requestError = httpCall(options, timeout or 6)
+        local code = responseCode(response)
+        lastResponse, lastError = response, requestError
+
+        if response and code and (code < 500 or attempt == limit) then
+            if code >= 200 and code < 300 then
+                return response, nil
+            end
+            return response, "HTTP " .. tostring(code)
+        end
+        if attempt < limit and State.alive then
+            task.wait(0.75)
+        end
+    end
+    return lastResponse, lastError or "no HTTP response after retry"
 end
 
 local function publish(message)
     if not RELAY_READY then
-        return false
+        return false, nil, "", "room key is unavailable"
     end
-    local response = relayRequest("/" .. TOPIC, message, 6)
+    local response, requestError = relayRequest("/" .. TOPIC, message, 8, 2)
     local code = responseCode(response)
-    return code ~= nil and code >= 200 and code < 300
+    local body = response and type(response.Body) == "string" and response.Body or ""
+    local ok = code ~= nil and code >= 200 and code < 300
+    return ok, code, body, requestError
 end
 
 local Button
@@ -539,7 +569,7 @@ local function toggleFromButton()
 
     if RELAY_READY then
         task.spawn(function()
-            local ok = publish({
+            local ok, code, body, requestError = publish({
                 t = "gumdrops-control",
                 kind = "state",
                 enabled = desired,
@@ -549,8 +579,12 @@ local function toggleFromButton()
                 sent = DateTime.now().UnixTimestampMillis,
             })
             if not ok then
-                warn("Gumdrops Relay: could not publish the ON/OFF command; other accounts may not receive it.")
-                addOutput("Relay publish failed; other accounts may not receive the toggle")
+                local detail = code and ("HTTP " .. tostring(code)) or tostring(requestError or "no response")
+                if body ~= "" then
+                    detail ..= " - " .. body:gsub("[%r%n]+", " "):sub(1, 100)
+                end
+                warn("Gumdrops Relay: publish failed after retry: " .. detail)
+                addOutput("Relay publish failed: " .. detail:sub(1, 115))
             else
                 addOutput("Relay command sent to shared room")
             end
@@ -5047,11 +5081,15 @@ local function handleEnvelope(envelope)
         return
     end
 
-    if message.kind == "state" then
+    if message.kind == "state" and type(message.enabled) == "boolean" then
         setRunning(message.enabled, message.runId, message.startAt)
+        if tostring(message.by or "") ~= tostring(Player.UserId) then
+            addOutput("Shared Gumdrops state received: " .. (message.enabled and "ON" or "OFF"))
+        end
     elseif message.kind == "heartbeat" and type(message.runId) == "string" then
         if State.runId == nil then
             setRunning(true, message.runId, message.startAt)
+            addOutput("Synced Gumdrops state from an active account")
         end
     end
 end
