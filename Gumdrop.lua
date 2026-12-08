@@ -1,4 +1,4 @@
--- Gumdrops Relay + Atlas hive positioning (position-gated Gumdrops/Oil + full performance panel)
+-- Gumdrops Relay + Atlas hive positioning (auto-saved per-account performance config)
 -- Run this same script on each account. The shared ON/OFF state controls Gumdrops and Oil.
 -- Both consumables are gated to the account's assigned spot; navigation runs independently.
 
@@ -19,17 +19,126 @@ local Player = Players.LocalPlayer
 if not Player then
     return
 end
+local VirtualUser = game:GetService("VirtualUser")
+
+-- Per-account performance config. The executor file is created on first run,
+-- then updated whenever a performance option changes and loaded on every rejoin.
+local PERFORMANCE_DEFAULTS = {
+    antialag = false,
+    hidetokens = false,
+    honeytokens = false,
+    hideparticles = false,
+    hidebees = false,
+    hidescenery = false,
+    hideballoons = false,
+    destroytextures = false,
+    destroydecor = false,
+    hide3d = false,
+    hideactors = false,
+    hidegameui = false,
+}
+
+-- Keep the config in the executor's root so readfile/writefile are sufficient.
+-- Each account gets its own file and therefore its own saved performance profile.
+local CONFIG_PATH = "GumdropsRelay_performance_" .. tostring(Player.UserId) .. ".json"
+local function executorFunction(name)
+    local fn = Env[name]
+    if type(fn) ~= "function" then
+        fn = _G[name]
+    end
+    return type(fn) == "function" and fn or nil
+end
+
+local readConfigFile = executorFunction("readfile")
+local writeConfigFile = executorFunction("writefile")
+local isConfigFile = executorFunction("isfile")
+local configPersistenceAvailable = type(writeConfigFile) == "function"
+    and type(readConfigFile) == "function"
+
+local function clonePerformanceConfig(source)
+    local clean = {}
+    local candidate = type(source) == "table" and source.performance or nil
+    if type(candidate) ~= "table" then
+        candidate = source
+    end
+    for key, defaultValue in pairs(PERFORMANCE_DEFAULTS) do
+        local value = type(candidate) == "table" and candidate[key] or nil
+        clean[key] = type(value) == "boolean" and value or defaultValue
+    end
+    return clean
+end
+
+local function ensureConfigFolder()
+    -- No folder is required; the config is stored as a single root-level file.
+    return configPersistenceAvailable
+end
+
+local function savePerformanceConfig(values)
+    if not configPersistenceAvailable then
+        return false
+    end
+    local folderOk = ensureConfigFolder()
+    if not folderOk then
+        return false
+    end
+    local payload = Http:JSONEncode({
+        version = 1,
+        userId = Player.UserId,
+        performance = clonePerformanceConfig(values),
+    })
+    local ok = pcall(writeConfigFile, CONFIG_PATH, payload)
+    return ok
+end
+
+local function loadPerformanceConfig()
+    local folderOk = ensureConfigFolder()
+    if not folderOk then
+        return clonePerformanceConfig(PERFORMANCE_DEFAULTS), false
+    end
+
+    local exists = false
+    if type(isConfigFile) == "function" then
+        local checkOk, result = pcall(isConfigFile, CONFIG_PATH)
+        if checkOk then
+            exists = result == true
+        else
+            exists = pcall(readConfigFile, CONFIG_PATH)
+        end
+    else
+        exists = pcall(readConfigFile, CONFIG_PATH)
+    end
+
+    if exists then
+        local readOk, raw = pcall(readConfigFile, CONFIG_PATH)
+        if readOk and type(raw) == "string" then
+            local decodeOk, decoded = pcall(Http.JSONDecode, Http, raw)
+            if decodeOk and type(decoded) == "table" then
+                return clonePerformanceConfig(decoded), true
+            end
+        end
+        -- Do not overwrite an existing but unreadable/invalid config file.
+        return clonePerformanceConfig(PERFORMANCE_DEFAULTS), false
+    end
+
+    local defaults = clonePerformanceConfig(PERFORMANCE_DEFAULTS)
+    local saved = savePerformanceConfig(defaults)
+    return defaults, saved
+end
+
+local LOADED_PERFORMANCE_CONFIG, CONFIG_LOADED_OK = loadPerformanceConfig()
 
 -- ==========================================
 -- ASSIGN EACH ACCOUNT'S USER ID TO A SPOT
--- Replace the three zero IDs with the other account IDs.
--- You supplied four positions; add a fifth row if you need a fifth assigned spot.
+-- ClaimHive = true: claim/find a hive first, then go to Position.
+-- ClaimHive = false: skip hive claiming and go straight to Position.
+-- Replace the zero IDs with the other account IDs.
+-- Four supplied positions are retained; add another row if you assign a fifth account.
 -- ==========================================
 local ASSIGNED_POSITIONS = {
-    { UserId = 10870066840, Position = Vector3.new(-74, 20.00, 10) },
-    { UserId = 0, Position = Vector3.new(-18, 20.00, 10) },
-    { UserId = 0, Position = Vector3.new(-18, 20.00, -38) },
-    { UserId = 0, Position = Vector3.new(-74, 20.00, -38) },
+    { UserId = 10870066840, Position = Vector3.new(-74, 20.00, 10), ClaimHive = true },
+    { UserId = 0, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
+    { UserId = 0, Position = Vector3.new(-18, 20.00, -38), ClaimHive = true },
+    { UserId = 0, Position = Vector3.new(-74, 20.00, -38), ClaimHive = true },
 }
 
 -- true = copy this account's own UserId; false = copy the closest other player's UserId.
@@ -104,7 +213,16 @@ local GumStatusLabel
 local RelayStatusLabel
 local PositionGateLabel
 local OilStatusLabel
+local ConfigStatusLabel
 local isPlayerAtAssignedPosition
+
+-- Reuse BubbleHop's original Player.Idled anti-idle handler.
+State.antiAfkConnection = Player.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.zero)
+    end)
+end)
 
 local function addOutput(message)
     local stamp = os.date("%H:%M:%S")
@@ -3116,14 +3234,24 @@ local function atlasRoute(fromPosition, targetPosition)
     return nil
 end
 
-local function getAssignedPosition()
+local function getAssignedEntry()
     local myId = tonumber(Player.UserId)
     for _, entry in ipairs(ASSIGNED_POSITIONS) do
         if tonumber(entry.UserId) == myId then
-            return entry.Position
+            return entry
         end
     end
     return nil
+end
+
+local function getAssignedPosition()
+    local entry = getAssignedEntry()
+    return entry and entry.Position or nil
+end
+
+local function shouldClaimHive()
+    local entry = getAssignedEntry()
+    return entry ~= nil and entry.ClaimHive == true
 end
 
 local function flatOffset(rootPosition, targetPosition)
@@ -4041,9 +4169,11 @@ local function applyPerformanceFeature(key, enabled)
                 addOutput("Destroy Decorations failed: " .. tostring(count):sub(1, 90))
             end
         end
+        savePerformanceConfig(State.performance)
         return
     elseif key == "destroytextures" then
         applyDestroyTextures(enabled)
+        savePerformanceConfig(State.performance)
         return
     elseif key == "hidescenery" then
         if enabled and not State.performance.hidescenery then
@@ -4051,6 +4181,7 @@ local function applyPerformanceFeature(key, enabled)
             applyHideFlowers(true)
             addOutput("Hide Flowers applied; rejoin restores them")
         end
+        savePerformanceConfig(State.performance)
         return
     elseif key == "hideballoons" then
         if enabled and not State.performance.hideballoons then
@@ -4058,12 +4189,14 @@ local function applyPerformanceFeature(key, enabled)
             applyHideBalloons(true)
             addOutput("Destroy Balloons applied; rejoin restores them")
         end
+        savePerformanceConfig(State.performance)
         return
     elseif key == "hidebees" then
         if enabled and not State.performance.hidebees then
             State.performance.hidebees = true
             applyHideBees(true)
         end
+        savePerformanceConfig(State.performance)
         return
     elseif key == "hideactors" then
         if enabled and not State.performance.hideactors then
@@ -4071,6 +4204,7 @@ local function applyPerformanceFeature(key, enabled)
             applyHideActors(true)
             addOutput("Hide Other Players applied; their local characters return after rejoin/respawn")
         end
+        savePerformanceConfig(State.performance)
         return
     end
 
@@ -4094,6 +4228,7 @@ local function applyPerformanceFeature(key, enabled)
         applyHideGameUI(enabled)
     end
     addOutput(key .. (enabled and " enabled" or " disabled"))
+    savePerformanceConfig(State.performance)
 end
 
 local function cleanupPerformance()
@@ -4318,6 +4453,8 @@ local PerformancePage = Pages.Performance
 label(PerformancePage, "CLIENT-SIDE VISUAL OPTIMIZATION", UDim2.new(1, 0, 0, 19), UDim2.fromOffset(0, 0), 10, COLORS.muted, true)
 label(PerformancePage, "Some cleanup is destructive until you rejoin the server.", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 18), 10, COLORS.muted, false)
 
+local PerformanceToggleRefresh = {}
+
 local function makePerformanceToggle(index, key, title, description, oneWay)
     local column = (index - 1) % 2
     local rowIndex = math.floor((index - 1) / 2)
@@ -4340,6 +4477,7 @@ local function makePerformanceToggle(index, key, title, description, oneWay)
         toggle.BackgroundColor3 = active and COLORS.green or COLORS.red
         toggle.AutoButtonColor = not (oneWay and active)
     end
+    PerformanceToggleRefresh[key] = refresh
     toggle.Activated:Connect(function()
         if oneWay and State.performance[key] then
             return
@@ -4368,14 +4506,124 @@ for index, option in ipairs(PerformanceOptions) do
     makePerformanceToggle(index, option[1], option[2], option[3], option[4])
 end
 
+-- Apply this account's saved settings after all performance handlers and toggles exist.
+for _, option in ipairs(PerformanceOptions) do
+    local key = option[1]
+    if LOADED_PERFORMANCE_CONFIG[key] == true then
+        applyPerformanceFeature(key, true)
+    end
+    if PerformanceToggleRefresh[key] then
+        PerformanceToggleRefresh[key]()
+    end
+end
+savePerformanceConfig(State.performance)
+
 -- Settings page
 local SettingsPage = Pages.Settings
-label(SettingsPage, "ACCOUNT", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 8), 10, COLORS.muted, true)
-label(SettingsPage, Player.Name .. "  /  " .. tostring(Player.UserId), UDim2.new(1, 0, 0, 26), UDim2.fromOffset(0, 28), 14, COLORS.text, true)
-label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 66), 10, COLORS.muted, true)
-label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 40), UDim2.fromOffset(0, 85), 11, RELAY_READY and COLORS.green or COLORS.muted, false)
-label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 133), 10, COLORS.muted, true)
-label(SettingsPage, "Gumdrops: 2010 ms   •   Oil: 10 minutes   •   Relay heartbeat: 35 s", UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 152), 11, COLORS.text, false)
+label(SettingsPage, "ACCOUNT", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 2), 10, COLORS.muted, true)
+label(SettingsPage, Player.Name .. "  /  " .. tostring(Player.UserId), UDim2.new(1, 0, 0, 22), UDim2.fromOffset(0, 18), 13, COLORS.text, true)
+label(SettingsPage, "RELAY", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 47), 10, COLORS.muted, true)
+label(SettingsPage, RELAY_READY and "Shared room key detected from getgenv().room_key" or "Missing room_key: ON/OFF will be local to this account", UDim2.new(1, 0, 0, 32), UDim2.fromOffset(0, 64), 10, RELAY_READY and COLORS.green or COLORS.muted, false)
+label(SettingsPage, "TIMING", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 100), 10, COLORS.muted, true)
+label(SettingsPage, "Gumdrops: 2010 ms  •  Oil: 10 min  •  Heartbeat: 35 s", UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 117), 10, COLORS.text, false)
+label(SettingsPage, "PERFORMANCE CONFIG  •  AUTO-SAVED PER USERID", UDim2.new(1, 0, 0, 16), UDim2.fromOffset(0, 143), 10, COLORS.muted, true)
+local ConfigInput = make("TextBox", SettingsPage, {
+    Name = "PerformanceConfigText",
+    Position = UDim2.fromOffset(0, 162),
+    Size = UDim2.new(1, 0, 0, 28),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+    ClearTextOnFocus = false,
+    Font = Enum.Font.Code,
+    TextSize = 9,
+    TextColor3 = COLORS.text,
+    PlaceholderColor3 = COLORS.muted,
+    PlaceholderText = "Paste a copied config here, or use Paste Config",
+    Text = "",
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+round(ConfigInput, 6)
+local CopyConfigButton = uiButton(SettingsPage, "CopyPerformanceConfig", "COPY CONFIG", UDim2.new(0.5, -4, 0, 28), UDim2.fromOffset(0, 197), COLORS.accent)
+local LoadConfigButton = uiButton(SettingsPage, "LoadPerformanceConfig", "PASTE / LOAD", UDim2.new(0.5, -4, 0, 28), UDim2.new(0.5, 4, 0, 197), COLORS.surface2)
+ConfigStatusLabel = label(SettingsPage,
+    CONFIG_LOADED_OK and "Saved config loaded; changes save automatically" or "Config file unavailable; check executor file APIs",
+    UDim2.new(1, 0, 0, 17), UDim2.fromOffset(0, 229), 9,
+    CONFIG_LOADED_OK and COLORS.green or COLORS.muted, false)
+
+local function performanceConfigText()
+    return Http:JSONEncode({ version = 1, performance = clonePerformanceConfig(State.performance) })
+end
+
+local function readClipboardText()
+    local getter = executorFunction("getclipboard") or executorFunction("readclipboard")
+    if type(getter) ~= "function" then
+        return nil
+    end
+    local ok, value = pcall(getter)
+    return ok and type(value) == "string" and value or nil
+end
+
+CopyConfigButton.Activated:Connect(function()
+    local payload = performanceConfigText()
+    ConfigInput.Text = payload
+    local copied = copyToClipboard(payload)
+    if copied then
+        ConfigStatusLabel.Text = "Copied. On the alt, paste into this box and press PASTE / LOAD."
+        ConfigStatusLabel.TextColor3 = COLORS.green
+    else
+        ConfigStatusLabel.Text = "Config shown in the box; copy its text manually."
+        ConfigStatusLabel.TextColor3 = COLORS.muted
+    end
+end)
+
+LoadConfigButton.Activated:Connect(function()
+    local raw = ConfigInput.Text
+    if type(raw) ~= "string" or raw == "" then
+        raw = readClipboardText()
+    end
+    if type(raw) ~= "string" or raw == "" then
+        ConfigStatusLabel.Text = "Paste config text into the box first."
+        ConfigStatusLabel.TextColor3 = COLORS.red
+        return
+    end
+
+    local decodeOk, decoded = pcall(Http.JSONDecode, Http, raw)
+    if not decodeOk or type(decoded) ~= "table" then
+        ConfigStatusLabel.Text = "Invalid config text; copy it again from the other account."
+        ConfigStatusLabel.TextColor3 = COLORS.red
+        return
+    end
+
+    local imported = clonePerformanceConfig(decoded)
+    local oneWaySkipped = false
+    for _, option in ipairs(PerformanceOptions) do
+        local key, oneWay = option[1], option[4]
+        local wanted = imported[key] == true
+        local current = State.performance[key] == true
+        if wanted ~= current then
+            if oneWay and not wanted and current then
+                oneWaySkipped = true
+            else
+                applyPerformanceFeature(key, wanted)
+            end
+        end
+        if PerformanceToggleRefresh[key] then
+            PerformanceToggleRefresh[key]()
+        end
+    end
+
+    local saved = savePerformanceConfig(State.performance)
+    if oneWaySkipped then
+        ConfigStatusLabel.Text = saved and "Loaded; one-way cleanup needs a rejoin to turn off." or "Loaded, but auto-save is unavailable."
+        ConfigStatusLabel.TextColor3 = COLORS.muted
+    elseif saved then
+        ConfigStatusLabel.Text = "Config loaded and saved for this UserId."
+        ConfigStatusLabel.TextColor3 = COLORS.green
+    else
+        ConfigStatusLabel.Text = "Config loaded for this session; executor file saving unavailable."
+        ConfigStatusLabel.TextColor3 = COLORS.muted
+    end
+end)
 
 -- Persistent compact output panel
 local OutputCard = make("Frame", Main, {
@@ -4460,16 +4708,24 @@ local function runNavigation()
             if not navigationActive(gen, character) then
                 return
             end
-            local hive = claimOrFindOwnHive(gen, character)
-            if not navigationActive(gen, character) then
-                return
-            end
-            local platform = hive and hive:FindFirstChild("Platform")
-            if platform and platform:IsA("BasePart") then
-                navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
-            end
             local target = getAssignedPosition()
             if target then
+                if shouldClaimHive() then
+                    local hive = claimOrFindOwnHive(gen, character)
+                    if not navigationActive(gen, character) then
+                        return
+                    end
+                    local platform = hive and hive:FindFirstChild("Platform")
+                    if platform and platform:IsA("BasePart") then
+                        navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
+                    end
+                else
+                    addOutput("Hive claiming disabled for this account; going directly to coordinates")
+                end
+
+                if not navigationActive(gen, character) then
+                    return
+                end
                 local reached = navigateTo(target, gen, character, "Walking to assigned spot")
                 setNavigationStatus(reached and "At assigned spot" or "Could not reach spot")
             else
@@ -4732,6 +4988,11 @@ State.shutdown = function()
     if CharacterAddedConnection then
         pcall(function()
             CharacterAddedConnection:Disconnect()
+        end)
+    end
+    if State.antiAfkConnection then
+        pcall(function()
+            State.antiAfkConnection:Disconnect()
         end)
     end
     if State.dragConnection then
