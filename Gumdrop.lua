@@ -136,9 +136,9 @@ local LOADED_PERFORMANCE_CONFIG, CONFIG_LOADED_OK = loadPerformanceConfig()
 -- Four supplied positions are retained; add another row if you assign a fifth account.
 -- ==========================================
 local ASSIGNED_POSITIONS = {
-    { UserId = 10870066840, Position = Vector3.new(-74, 20.00, 10), ClaimHive = true },
-    { UserId = 10861821740, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
-    { UserId = 10923137845, Position = Vector3.new(-18, 20.00, -38), ClaimHive = true },
+    { UserId = 3897404827, Position = Vector3.new(-74, 20.00, 10), ClaimHive = true },
+    { UserId = 7479388132, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
+    { UserId = 8427283733, Position = Vector3.new(-18, 20.00, -38), ClaimHive = true },
     { UserId = 0, Position = Vector3.new(-74, 20.00, -38), ClaimHive = true },
 }
 
