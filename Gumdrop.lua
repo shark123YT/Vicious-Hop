@@ -139,7 +139,7 @@ local ASSIGNED_POSITIONS = {
     { UserId = 3897404827, Position = Vector3.new(-74, 20.00, 10), ClaimHive = true },
     { UserId = 7479388132, Position = Vector3.new(-18, 20.00, 10), ClaimHive = true },
     { UserId = 8427283733, Position = Vector3.new(-18, 20.00, -38), ClaimHive = true },
-    { UserId = 0, Position = Vector3.new(-74, 20.00, -38), ClaimHive = true },
+    { UserId = 8594559634, Position = Vector3.new(-74, 20.00, -38), ClaimHive = true },
 }
 
 -- true = copy this account's own UserId; false = copy the closest other player's UserId.
