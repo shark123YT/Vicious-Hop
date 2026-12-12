@@ -264,6 +264,7 @@ local PositionGateLabel
 local OilStatusLabel
 local ConfigStatusLabel
 local isPlayerAtAssignedPosition
+local assignedPositionDistance
 
 -- Reuse BubbleHop's original Player.Idled anti-idle handler.
 State.antiAfkConnection = Player.Idled:Connect(function()
@@ -482,26 +483,58 @@ local function refreshButton()
     end
 end
 
-local eventsFolder = ReplicatedStorage:WaitForChild("Events", 15)
-local Event = eventsFolder and eventsFolder:WaitForChild("PlayerActivesCommand", 15)
-if not Event then
-    warn("Gumdrops Relay: PlayerActivesCommand was not found; navigation can still run, but active-item commands are unavailable.")
+-- Resolve the active-item remote when it is needed instead of caching a possibly
+-- missing reference at startup. On slower joins, Events/PlayerActivesCommand can
+-- replicate after the script has already started.
+local function getPlayerActivesRemote(timeout)
+    timeout = tonumber(timeout) or 5
+    local eventsFolder = ReplicatedStorage:FindFirstChild("Events")
+    if not eventsFolder then
+        eventsFolder = ReplicatedStorage:WaitForChild("Events", timeout)
+    end
+    if not eventsFolder then
+        return nil, "ReplicatedStorage.Events did not replicate"
+    end
+
+    local remote = eventsFolder:FindFirstChild("PlayerActivesCommand")
+    if not remote then
+        remote = eventsFolder:WaitForChild("PlayerActivesCommand", timeout)
+    end
+    if not remote then
+        return nil, "Events.PlayerActivesCommand did not replicate"
+    end
+    if not remote:IsA("RemoteEvent") and not remote:IsA("RemoteFunction") then
+        return nil, "PlayerActivesCommand has an unexpected class: " .. remote.ClassName
+    end
+    return remote
+end
+
+local function firePlayerActive(itemName)
+    local remote, lookupError = getPlayerActivesRemote(5)
+    if not remote then
+        return false, lookupError
+    end
+    local ok, err = pcall(function()
+        local payload = { Name = itemName }
+        if remote:IsA("RemoteFunction") then
+            remote:InvokeServer(payload)
+        else
+            remote:FireServer(payload)
+        end
+    end)
+    if not ok then
+        return false, tostring(err)
+    end
+    return true
 end
 
 local function useSprinklerBuilder()
-    if not Event then
-        addOutput("Sprinkler Builder skipped: PlayerActivesCommand unavailable")
-        return
-    end
-
-    local ok, err = pcall(function()
-        Event:FireServer({ Name = "Sprinkler Builder" })
-    end)
+    local ok, err = firePlayerActive("Sprinkler Builder")
     if ok then
         addOutput("Sprinkler Builder activation sent after arrival")
     else
         warn("Gumdrops Relay: Sprinkler Builder activation failed: " .. tostring(err))
-        addOutput("Sprinkler Builder failed; it can retry on the next arrival")
+        addOutput("Sprinkler Builder failed: " .. tostring(err):sub(1, 75))
     end
 end
 
@@ -559,16 +592,21 @@ local function setRunning(enabled, runId, startAt)
                 end
 
                 if State.inPosition and isPlayerAtAssignedPosition and isPlayerAtAssignedPosition() then
-                    local ok, err = pcall(function()
-                        if not Event then
-                            error("PlayerActivesCommand is unavailable")
-                        end
-                        Event:FireServer({
-                            Name = "Gumdrops",
-                        })
-                    end)
+                    local ok, err = firePlayerActive("Gumdrops")
                     if not ok then
-                        warn("Gumdrops Relay: FireServer failed: " .. tostring(err))
+                        local now = os.clock()
+                        if now - (State.lastGumdropsRemoteErrorAt or 0) >= 15 then
+                            State.lastGumdropsRemoteErrorAt = now
+                            warn("Gumdrops Relay: activation failed: " .. tostring(err))
+                            addOutput("Gumdrops remote error: " .. tostring(err):sub(1, 75))
+                        end
+                    end
+                else
+                    local now = os.clock()
+                    if now - (State.lastGumdropsGateLogAt or 0) >= 15 then
+                        State.lastGumdropsGateLogAt = now
+                        local distance = assignedPositionDistance()
+                        addOutput("Gumdrops paused by position gate" .. (distance and (" (" .. string.format("%.1f", distance) .. " studs away)") or ""))
                     end
                 end
 
@@ -3542,6 +3580,16 @@ local function flatOffset(rootPosition, targetPosition)
     return Vector3.new(targetPosition.X - rootPosition.X, 0, targetPosition.Z - rootPosition.Z)
 end
 
+assignedPositionDistance = function()
+    local target = getAssignedPosition()
+    local character = Player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not target or not root then
+        return nil
+    end
+    return flatOffset(root.Position, target).Magnitude
+end
+
 -- The original BubbleHop source checks BuffTile.GetBuffInfo("Oil") before using Oil.
 -- This avoids consuming another Oil while the 10-minute buff is already active.
 local OIL_SECONDS = 610
@@ -4073,18 +4121,27 @@ end
 
 local function callClaimHive(hiveId)
     local events = ReplicatedStorage:FindFirstChild("Events")
-    local remote = events and events:FindFirstChild("ClaimHive")
-    if not remote then
-        return false
+    if not events then
+        events = ReplicatedStorage:WaitForChild("Events", 5)
     end
-    local ok = pcall(function()
+    local remote = events and events:FindFirstChild("ClaimHive")
+    if events and not remote then
+        remote = events:WaitForChild("ClaimHive", 5)
+    end
+    if not remote then
+        return false, "Events.ClaimHive did not replicate"
+    end
+    local ok, err = pcall(function()
         if remote:IsA("RemoteFunction") then
             remote:InvokeServer(hiveId)
         else
             remote:FireServer(hiveId)
         end
     end)
-    return ok
+    if not ok then
+        return false, tostring(err)
+    end
+    return true, nil
 end
 
 local function claimOrFindOwnHive(generation, character)
@@ -4121,7 +4178,14 @@ local function claimOrFindOwnHive(generation, character)
                         if not navigationActive(generation, character) then
                             return nil
                         end
-                        callClaimHive(id.Value)
+                        local claimSent, claimError = callClaimHive(id.Value)
+                        if not claimSent then
+                            local now = os.clock()
+                            if now - (State.lastClaimRemoteErrorAt or 0) >= 10 then
+                                State.lastClaimRemoteErrorAt = now
+                                addOutput("ClaimHive remote error: " .. tostring(claimError):sub(1, 75))
+                            end
+                        end
                         task.wait(0.3)
                         hive = ownHive()
                         if hive then
@@ -5314,10 +5378,8 @@ local function runNavigation(skipHive)
                     if not navigationActive(gen, character) then
                         return
                     end
-                    local platform = hive and hive:FindFirstChild("Platform")
-                    if platform and platform:IsA("BasePart") then
-                        navigateTo(platform.Position + Vector3.new(0, 2, 6), gen, character, "Returning to hive")
-                    end
+                    -- claimOrFindOwnHive() already walks to and claims an unowned hive.
+                    -- If a hive was already owned, continue directly to the selected field.
                 elseif skipHive then
                     addOutput("Recovery navigation: skipping hive claim")
                 else
@@ -5454,9 +5516,10 @@ task.spawn(function()
             end
         end
         if PositionGateLabel and PositionGateLabel.Parent then
+            local distance = assignedPositionDistance()
             PositionGateLabel.Text = State.inPosition
                 and "POSITION GATE  •  IN POSITION — consumables enabled"
-                or "POSITION GATE  •  OUTSIDE SPOT — consumables paused"
+                or ("POSITION GATE  •  OUTSIDE SPOT — " .. (distance and (string.format("%.1f studs away", distance) .. " — consumables paused") or "waiting for character"))
             PositionGateLabel.TextColor3 = State.inPosition and COLORS.green or COLORS.muted
         end
         if OilStatusLabel and OilStatusLabel.Parent then
@@ -5487,7 +5550,7 @@ task.spawn(function()
     while State.alive do
         local now = os.clock()
         local eligible = State.running and State.inPosition
-            and isPlayerAtAssignedPosition and isPlayerAtAssignedPosition() and Event ~= nil
+            and isPlayerAtAssignedPosition and isPlayerAtAssignedPosition()
         if eligible then
             if not wasEligible or State.oilSyncNeeded then
                 local remaining = getOilBuffRemaining()
@@ -5506,15 +5569,13 @@ task.spawn(function()
                 if remaining ~= nil and remaining > 1 then
                     State.oilCountdown = remaining
                 else
-                    local ok, err = pcall(function()
-                        Event:FireServer({ Name = "Oil" })
-                    end)
+                    local ok, err = firePlayerActive("Oil")
                     if ok then
                         State.oilCountdown = OIL_SECONDS
                         addOutput("Oil activation sent (10-minute timer started)")
                     else
                         State.oilCountdown = 15
-                        addOutput("Oil activation failed; retrying in 15 s: " .. tostring(err):sub(1, 60))
+                        addOutput("Oil activation failed; retrying in 15 s: " .. tostring(err):sub(1, 75))
                     end
                 end
             end
@@ -5689,5 +5750,5 @@ State.shutdown = function()
 end
 
 -- Initial positioning starts as soon as the UI and navigation controls are ready.
-addOutput("UI ready; select Spider Field or Pepper Patch in Navigation; consumables require Gumdrops ON + position")
+addOutput("UI ready; active-item remote is resolved on demand; consumables require Gumdrops ON + position")
 scheduleNavigation("startup")
