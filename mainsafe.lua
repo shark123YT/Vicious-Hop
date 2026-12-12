@@ -169,6 +169,15 @@ local ASSIGNED_POSITIONS = {
     { UserId = 8594559634, Position = Vector3.new(-74, 20.00, -38), PepperPosition = Vector3.new(-506, 121.452, 510), ClaimHive = true },
 }
 
+-- Only these configured accounts can change the shared Gumdrops state.
+local ASSIGNED_USER_ID_SET = {}
+for _, entry in ipairs(ASSIGNED_POSITIONS) do
+    local userId = tonumber(entry.UserId)
+    if userId and userId > 0 then
+        ASSIGNED_USER_ID_SET[userId] = true
+    end
+end
+
 -- true = copy this account's own UserId; false = copy the closest other player's UserId.
 local COPY_MY_OWN_USER_ID = true
 
@@ -237,6 +246,8 @@ local State = {
     relaySynced = false,
     relaySyncStartedAt = os.clock(),
     relayLastHeartbeat = 0,
+    relayOwnerUserId = nil,
+    relayLastAppliedSentMs = 0,
     relayUserChanged = false,
     inPosition = false,
     oilCountdown = nil,
@@ -625,18 +636,40 @@ local function newRunId()
     return Http:GenerateGUID(false)
 end
 
-local function presencePayload(enabled)
+local function nextRelayTimestamp()
+    local now = DateTime.now().UnixTimestampMillis
+    local previousSent = tonumber(State.relayLastAppliedSentMs) or 0
+    local sent = math.max(now, previousSent + 1)
+    State.relayLastAppliedSentMs = sent
+    State.relayOwnerUserId = Player.UserId
+    State.relayLastHeartbeat = os.clock()
+    return sent
+end
+
+local function presencePayload(enabled, sent)
     return {
         t = "here",
         name = Player.Name,
         role = "Alt",
         mode = enabled and "vichop" or "sprouts",
         job = game.JobId,
+        userId = Player.UserId,
+        sent = sent,
     }
 end
 
-local function publishSharedState(enabled, context)
-    local ok, code, body, requestError = publish(presencePayload(enabled))
+local function publishSharedState(enabled, context, sent)
+    sent = tonumber(sent) or nextRelayTimestamp()
+    local lastApplied = tonumber(State.relayLastAppliedSentMs) or 0
+    if sent < lastApplied then
+        -- A newer account toggle arrived while this publish was queued; do not resurrect stale state.
+        return false
+    end
+    if sent > lastApplied then
+        State.relayLastAppliedSentMs = sent
+    end
+    State.relayOwnerUserId = Player.UserId
+    local ok, code, body, requestError = publish(presencePayload(enabled, sent))
     if not ok then
         local detail = code and ("HTTP " .. tostring(code)) or tostring(requestError or "no response")
         if body ~= "" then
@@ -655,6 +688,7 @@ end
 local function toggleFromButton()
     local desired = not State.running
     State.relayUserChanged = true
+    local sent = nextRelayTimestamp()
     local runId = newRunId()
     local startAt = desired and (DateTime.now().UnixTimestampMillis + 3000) or nil
 
@@ -662,7 +696,7 @@ local function toggleFromButton()
 
     if RELAY_READY then
         task.spawn(function()
-            publishSharedState(desired, "toggle")
+            publishSharedState(desired, "toggle", sent)
         end)
     end
 end
@@ -5586,7 +5620,8 @@ task.spawn(function()
     end
 end)
 
--- Relay listener: use the exact `here` message format proven by GumdropsRelay_Debug_1234.
+-- Relay listener: only configured accounts can control the shared state.
+-- Timestamp ordering prevents an old OFF/ON heartbeat from overriding a newer button press.
 local function handleEnvelope(envelope)
     if type(envelope) ~= "table"
         or (envelope.event ~= nil and envelope.event ~= "message")
@@ -5599,7 +5634,16 @@ local function handleEnvelope(envelope)
     if not decoded or type(message) ~= "table" or message.t ~= "here" then
         return
     end
-    if message.name == Player.Name or message.role ~= "Alt" then
+    if message.role ~= "Alt" then
+        return
+    end
+
+    local senderUserId = tonumber(message.userId)
+    local sent = tonumber(message.sent)
+    if not senderUserId or not ASSIGNED_USER_ID_SET[senderUserId] or not sent then
+        return
+    end
+    if sent <= (tonumber(State.relayLastAppliedSentMs) or 0) then
         return
     end
 
@@ -5612,14 +5656,16 @@ local function handleEnvelope(envelope)
         return
     end
 
+    State.relayLastAppliedSentMs = sent
+    State.relayOwnerUserId = senderUserId
     State.relaySawRemoteState = true
     State.relaySynced = true
     if State.running ~= enabled then
         setRunning(enabled, nil, nil)
-        addOutput("Shared Gumdrops state received: " .. (enabled and "ON" or "OFF"))
+        addOutput("Shared Gumdrops state received: " .. (enabled and "ON" or "OFF") .. " from " .. tostring(message.name or senderUserId))
     end
     if RelayStatusLabel and RelayStatusLabel.Parent then
-        RelayStatusLabel.Text = "Connected; synced from " .. tostring(message.name)
+        RelayStatusLabel.Text = "Connected; synced from " .. tostring(message.name or senderUserId)
         RelayStatusLabel.TextColor3 = COLORS.green
     end
 end
@@ -5675,27 +5721,26 @@ if RELAY_READY then
         end
     end)
 
-    -- Wait briefly for another alt's current state before publishing this account's
-    -- initial state. Then send a presence heartbeat even while Gumdrops is OFF so
-    -- newly joined accounts can discover the current shared ON/OFF setting.
+    -- Never publish a startup OFF state: simultaneous alts would overwrite the user's
+    -- first ON command. The first valid recent state message elects its sender as owner.
+    -- Only that owner publishes heartbeats, so idle alts cannot keep broadcasting stale OFF.
     task.spawn(function()
         while State.alive do
             local now = os.clock()
             if not State.relaySynced and now - State.relaySyncStartedAt >= 3 then
                 State.relaySynced = true
                 if not State.relaySawRemoteState then
-                    State.relayLastHeartbeat = now
-                    task.spawn(function()
-                        publishSharedState(State.running, "initial sync")
-                    end)
+                    addOutput("Relay ready; waiting for a shared Gumdrops toggle")
                 end
             end
 
-            if State.relaySynced and now - State.relayLastHeartbeat >= HEARTBEAT_SECONDS then
-                State.relayLastHeartbeat = now
+            if State.relaySynced
+                and State.relayOwnerUserId == Player.UserId
+                and now - State.relayLastHeartbeat >= HEARTBEAT_SECONDS then
                 local currentState = State.running
+                local sent = nextRelayTimestamp()
                 task.spawn(function()
-                    publishSharedState(currentState, "heartbeat")
+                    publishSharedState(currentState, "heartbeat", sent)
                 end)
             end
             task.wait(0.5)
