@@ -5332,7 +5332,17 @@ local function runNavigation(skipHive)
                 if reached then
                     State.positionEstablished = true
                     State.recoveryOutsideSince = nil
-                    useSprinklerBuilder()
+
+                    -- Let server-side character position and physics settle before placing.
+                    task.wait(2)
+                    if not navigationActive(gen, character) then
+                        return
+                    end
+                    if isPlayerAtAssignedPosition() then
+                        useSprinklerBuilder()
+                    else
+                        addOutput("Sprinkler Builder delayed: position changed during arrival; recovery will correct it")
+                    end
                 end
             else
                 setNavigationStatus("No spot for UserId " .. tostring(Player.UserId))
@@ -5362,8 +5372,9 @@ FieldSelectButton.Activated:Connect(function()
     State.recoveryOutsideSince = nil
     refreshFieldSelectionUI()
     addOutput("Destination changed to " .. nextField .. (saved and " (saved for this UserId)" or " (session only; file saving unavailable)"))
-    -- Switching fields reuses the already-selected hive state and walks directly to the new coordinates.
-    runNavigation(true)
+    -- A field switch performs the normal hive check first, then walks to the new field.
+    -- claimOrFindOwnHive() returns the current hive immediately if this account already owns one.
+    runNavigation(false)
 end)
 
 local function scheduleNavigation(reason, skipHive)
