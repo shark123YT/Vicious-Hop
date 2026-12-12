@@ -1,5 +1,4 @@
-
--- Gumdrops Relay + Atlas hive positioning (auto-saved per-account performance config)
+-- Gumdrops Relay + BubbleHop Atlas field positioning (Pepper J/K/C/G routes preserved)
 -- Run this same script on each account. The shared ON/OFF state controls Gumdrops and Oil.
 -- Both consumables are gated to the account's assigned spot; navigation runs independently.
 
@@ -3218,6 +3217,9 @@ local ATLAS_MAP = [=[
 13 2 0
 ]=]
 
+-- Atlas 1.2 walking graph. Keep the route marks from the original BubbleHop graph:
+-- J/K are deliberate jumps, G is the 35-bee gate, and C is the Pepper approach jump.
+-- The previous lightweight parser discarded those marks, which disconnected Pepper Patch.
 local function buildWalkGraph(mapText)
     local nodes, grid = {}, {}
     local id, x, y, z, previous = 0, 0, 0, 0, nil
@@ -3238,22 +3240,18 @@ local function buildWalkGraph(mapText)
         if not dx or not dy or not dz then
             return
         end
-        x += tonumber(dx)
-        y += tonumber(dy)
-        z += tonumber(dz)
-
+        x, y, z = x + tonumber(dx), y + tonumber(dy), z + tonumber(dz)
         local entry = getNode(id)
         entry.point = Vector3.new(x, y, z)
 
-        -- Empty links are two-way walks; O links are one-way walks in the source Atlas map.
-        -- Jump/glider/toy-only links are intentionally excluded for this hive-area walker.
         for offset, mark in links:gmatch("(%-?%d+)(%a?)") do
-            if mark == "" or mark == "O" then
-                local peer = id + tonumber(offset)
-                entry.edges[peer] = true
-                if mark == "" then
-                    getNode(peer).edges[id] = true
-                end
+            local peer = id + tonumber(offset)
+            if mark == "" then
+                entry.edges[peer] = ""
+                getNode(peer).edges[id] = ""
+            else
+                -- O is an ordinary one-way walking edge in the original Atlas graph.
+                entry.edges[peer] = mark == "O" and "" or mark
             end
         end
 
@@ -3289,13 +3287,12 @@ local function buildWalkGraph(mapText)
             end
         end
     end
-
     return { nodes = nodes, grid = grid }
 end
 
 local WalkGraph = buildWalkGraph(ATLAS_MAP)
 
-local function nearbyNodes(graph, position, radius)
+local function atlasNearby(graph, position, radius)
     local found = {}
     local cx, cz = math.floor(position.X / 48), math.floor(position.Z / 48)
     local reach = math.ceil(radius / 48)
@@ -3303,7 +3300,8 @@ local function nearbyNodes(graph, position, radius)
         for dz = -reach, reach do
             local bucket = graph.grid[(cx + dx) .. ":" .. (cz + dz)] or {}
             for _, nodeId in ipairs(bucket) do
-                local distance = (graph.nodes[nodeId].point - position).Magnitude
+                local node = graph.nodes[nodeId]
+                local distance = (node.point - position).Magnitude
                 if distance <= radius then
                     found[#found + 1] = { id = nodeId, cost = distance }
                 end
@@ -3355,83 +3353,163 @@ local function heapPop(heap)
     return first
 end
 
-local function atlasRoute(fromPosition, targetPosition)
-    -- Use several nearby start AND goal nodes. Picking only the geometrically nearest
-    -- goal can select a one-way/disconnected Atlas node and make a valid route look absent.
-    local starts = nearbyNodes(WalkGraph, fromPosition, 100)
-    if #starts == 0 then
+-- Use Bee Swarm's own ClientStatCache for the 35-bee gate check, as BubbleHop does.
+local beeStatCache
+local function getBeeCount()
+    if not beeStatCache then
+        local moduleScript = ReplicatedStorage:FindFirstChild("ClientStatCache")
+            or ReplicatedStorage:WaitForChild("ClientStatCache", 12)
+        if moduleScript then
+            local ok, module = pcall(require, moduleScript)
+            if ok and type(module) == "table" then
+                beeStatCache = module
+            end
+        end
+    end
+    if not beeStatCache then
+        return nil
+    end
+    local ok, stats = pcall(function()
+        return beeStatCache:Get()
+    end)
+    if not ok or type(stats) ~= "table" or type(stats.Honeycomb) ~= "table" then
+        return nil
+    end
+    local count = 0
+    for _, row in pairs(stats.Honeycomb) do
+        if type(row) == "table" then
+            for _, cell in pairs(row) do
+                if type(cell) == "table" and cell.Type and cell.Type ~= "Empty" then
+                    count += 1
+                end
+            end
+        end
+    end
+    return count
+end
+
+-- BubbleHop's Atlas A* planner, retaining the gate and jump edge semantics.
+local function atlasPlan(graph, starts, goal, target, rejected, bees)
+    local nodes = graph.nodes
+    local goalPoint = nodes[goal] and nodes[goal].point
+    if not goalPoint or #starts == 0 then
         return nil
     end
 
-    local goals = nearbyNodes(WalkGraph, targetPosition, 48)
-    if #goals == 0 then
-        goals = nearbyNodes(WalkGraph, targetPosition, 120)
-    end
-    if #goals == 0 then
-        goals = nearbyNodes(WalkGraph, targetPosition, 400)
-    end
-    if #goals == 0 then
-        return nil
-    end
-
-    local goalCosts = {}
-    for _, goal in ipairs(goals) do
-        goalCosts[goal.id] = goal.cost
-    end
-
-    -- Multi-source Dijkstra: start from the nearest 24 walk nodes and consider
-    -- every reachable target-side node, including its remaining distance to the exact target.
-    local distances, previous, closed, heap = {}, {}, {}, {}
-    local bestGoal, bestTotal = nil, math.huge
-    for index = 1, math.min(24, #starts) do
-        local start = starts[index]
-        local cost = start.cost * 2
-        if cost < (distances[start.id] or math.huge) then
-            distances[start.id] = cost
-            heapPush(heap, { id = start.id, priority = cost })
+    local heap = {}
+    local distances, previous, marks, closed = {}, {}, {}, {}
+    for _, start in ipairs(starts) do
+        if nodes[start.id] and start.cost < (distances[start.id] or math.huge) then
+            distances[start.id] = start.cost
+            heapPush(heap, { id = start.id, priority = start.cost })
         end
     end
 
     while #heap > 0 do
         local current = heapPop(heap)
-        local nodeId = current.id
-        if not closed[nodeId] then
-            closed[nodeId] = true
-            local finalDistance = goalCosts[nodeId]
-            if finalDistance then
-                local total = current.priority + finalDistance
-                if total < bestTotal then
-                    bestGoal, bestTotal = nodeId, total
+        local id = current.id
+        if not closed[id] then
+            closed[id] = true
+            if id == goal then
+                local route = { { point = target, mark = "" } }
+                while id do
+                    local from = previous[id]
+                    table.insert(route, 1, {
+                        id = id,
+                        from = from,
+                        point = nodes[id].point,
+                        mark = marks[id] or "",
+                    })
+                    id = from
                 end
+                return route
             end
 
-            if current.priority <= bestTotal then
-                local point = WalkGraph.nodes[nodeId].point
-            for peer in pairs(WalkGraph.nodes[nodeId].edges) do
-                local peerNode = WalkGraph.nodes[peer]
-                if peerNode and not closed[peer] then
-                    local cost = distances[nodeId] + (peerNode.point - point).Magnitude
+            local point = nodes[id].point
+            for peer, mark in pairs(nodes[id].edges) do
+                local node = nodes[peer]
+                if node and not closed[peer] and not rejected[id .. ":" .. peer]
+                    and (mark ~= "G" or bees >= 35)
+                    and mark ~= "X" and mark ~= "E" and mark ~= "F" and mark ~= "H" then
+                    local step = (node.point - point).Magnitude + ((mark == "" or mark == "G") and 0 or 4)
+                    local cost = distances[id] + step
                     if cost < (distances[peer] or math.huge) then
-                        distances[peer] = cost
-                        previous[peer] = nodeId
+                        distances[peer], previous[peer], marks[peer] = cost, id, mark
                         heapPush(heap, { id = peer, priority = cost })
                     end
                 end
             end
+        end
+    end
+    return nil
+end
+
+local AtlasRay
+local function atlasRoute(fromPosition, targetPosition, rejected)
+    if not AtlasRay then
+        local include = {}
+        for _, name in ipairs({ "Map", "Decorations", "Gates", "Leaderboards" }) do
+            local folder = workspace:FindFirstChild(name)
+            if folder then
+                include[#include + 1] = folder
+            end
+        end
+        AtlasRay = RaycastParams.new()
+        AtlasRay.FilterType = Enum.RaycastFilterType.Include
+        AtlasRay.FilterDescendantsInstances = include
+    end
+
+    local starts, nearest, checked = {}, nil, 0
+    for _, entry in ipairs(atlasNearby(WalkGraph, fromPosition, 100)) do
+        if not rejected[entry.id] then
+            nearest = nearest or entry
+            checked += 1
+            local point = WalkGraph.nodes[entry.id].point
+            local obstructed = #AtlasRay.FilterDescendantsInstances > 0
+                and workspace:Raycast(fromPosition, point - fromPosition, AtlasRay) ~= nil
+            if not obstructed then
+                starts[#starts + 1] = { id = entry.id, cost = entry.cost * 2 }
+                if #starts >= 4 or checked >= 24 then
+                    break
+                end
+            elseif checked >= 24 then
+                break
             end
         end
     end
-
-    if bestGoal then
-        local route = {}
-        local cursor = bestGoal
-        while cursor do
-            table.insert(route, 1, cursor)
-            cursor = previous[cursor]
-        end
-        return route
+    if #starts == 0 and nearest then
+        starts[1] = { id = nearest.id, cost = nearest.cost * 2 }
     end
-    return nil
+
+    local goal
+    for _, radius in ipairs({ 48, 120, 400 }) do
+        goal = atlasNearby(WalkGraph, targetPosition, radius)[1]
+        if goal then
+            break
+        end
+    end
+    if not goal then
+        return nil, "No Atlas nodes are near the selected destination"
+    end
+
+    local bees = getBeeCount()
+    if bees == nil then
+        -- The field's own gate still enforces access; do not fail navigation solely because
+        -- this executor could not read the client stat cache during startup.
+        bees = 35
+        if not State.beeCountWarningShown then
+            State.beeCountWarningShown = true
+            addOutput("Bee count unavailable; attempting Pepper route through the 35-bee gate")
+        end
+    elseif State.selectedField == "Pepper Patch" and bees < 35 then
+        return nil, ("Pepper Patch requires 35 bees; this account has %d"):format(bees)
+    end
+
+    local route = atlasPlan(WalkGraph, starts, goal.id, targetPosition, rejected, bees)
+    if not route and State.selectedField == "Pepper Patch" and bees < 35 then
+        return nil, ("Pepper Patch requires 35 bees; this account has %d"):format(bees)
+    end
+    return route
 end
 
 local function getAssignedEntry()
@@ -3543,10 +3621,7 @@ local function walkToPoint(targetPosition, generation, character, tolerance)
 
     local started = os.clock()
     local timeout = math.clamp(initialDistance / math.max(12, humanoid.WalkSpeed) * 2 + 6, 8, 30)
-    local lastSample = os.clock()
-    local lastPosition = root.Position
-    local lastProgress = os.clock()
-    local lastJump = 0
+    local lastSample, lastPosition, lastProgress = os.clock(), root.Position, os.clock()
 
     while navigationActive(generation, character) and humanoid.Health > 0 and root.Parent do
         local offset = flatOffset(root.Position, targetPosition)
@@ -3557,11 +3632,6 @@ local function walkToPoint(targetPosition, generation, character, tolerance)
         end
 
         humanoid:Move(offset.Unit, false)
-        if targetPosition.Y > root.Position.Y + 2.5 and os.clock() - lastJump > 0.8 then
-            humanoid.Jump = true
-            lastJump = os.clock()
-        end
-
         movementFrame:Wait()
         local now = os.clock()
         if now - lastSample >= 0.25 then
@@ -3572,10 +3642,8 @@ local function walkToPoint(targetPosition, generation, character, tolerance)
                 humanoid:Move(Vector3.zero, false)
                 return false
             end
-            lastPosition = root.Position
-            lastSample = now
+            lastPosition, lastSample = root.Position, now
         end
-
         if now - started > timeout then
             humanoid:Move(Vector3.zero, false)
             return false
@@ -3588,33 +3656,332 @@ local function walkToPoint(targetPosition, generation, character, tolerance)
     return false
 end
 
-local function followAtlasRoute(targetPosition, generation, character)
+-- BubbleHop Atlas movement step, including the deliberate J/K jump timing used on the
+-- final elevated approach into Pepper Patch. Returns nil and the failed edge to re-plan it.
+local function atlasWalkStep(move, route, index, point, mark)
+    local humanoid, root, frame, alive, flat = move.humanoid, move.root, move.frame, move.alive, move.flat
+    local land, pause = move.land, move.pause
+
+    if mark == "J" or mark == "K" then
+        if mark == "K" and humanoid.WalkSpeed > 55 and not pause(0.1) then
+            return false
+        end
+        if not land() then
+            return false
+        end
+        humanoid:Move(Vector3.zero, false)
+        if not pause(0.12) or not land() then
+            return false
+        end
+        local groundDeadline = os.clock() + 0.75
+        while alive() and humanoid.FloorMaterial == Enum.Material.Air and os.clock() < groundDeadline do
+            frame:Wait()
+        end
+        if not alive() then
+            return false
+        elseif humanoid.FloorMaterial == Enum.Material.Air then
+            return nil
+        end
+
+        local direction
+        local previousStep = route[index - 1]
+        if previousStep and previousStep.point then
+            local edge = Vector3.new(point.X - previousStep.point.X, 0, point.Z - previousStep.point.Z)
+            if edge.Magnitude > 0.5 then
+                direction = edge.Unit
+            end
+        end
+        if not direction then
+            local offset = flat(point)
+            if offset.Magnitude < 0.1 then
+                return true
+            end
+            direction = offset.Unit
+        end
+
+        if not alive() then
+            return false
+        end
+        humanoid:Move(direction, false)
+        frame:Wait()
+        if not alive() then
+            humanoid:Move(Vector3.zero, false)
+            return false
+        end
+        if humanoid.FloorMaterial ~= Enum.Material.Air then
+            humanoid.Jump = true
+            frame:Wait()
+            humanoid.Jump = false
+        end
+
+        local started = os.clock()
+        local distance = flat(point).Magnitude
+        local limit = started + math.clamp(distance / math.max(12, humanoid.WalkSpeed) * 2.5 + 2, 3, 8)
+        local bestDistance, lastProgress = distance, started
+        while alive() and flat(point).Magnitude > 3.5 and os.clock() < limit do
+            humanoid:Move(direction, false)
+            frame:Wait()
+            local currentDistance = flat(point).Magnitude
+            if currentDistance < bestDistance - 0.15 then
+                bestDistance, lastProgress = currentDistance, os.clock()
+            elseif os.clock() - lastProgress > 1.5 then
+                humanoid:Move(Vector3.zero, false)
+                return nil
+            end
+        end
+        humanoid:Move(Vector3.zero, false)
+        if not alive() then
+            return false
+        end
+        if flat(point).Magnitude > 4.5 then
+            return nil
+        end
+        if not land() then
+            return false
+        end
+        return flat(point).Magnitude <= 5
+    end
+
+    local startY, previous, stalled = root.Position.Y, root.Position, 0
+    local started = os.clock()
+    local limit = started + flat(point).Magnitude / math.max(16, humanoid.WalkSpeed) + 3
+    local final = index == #route
+    while true do
+        if not alive() then
+            humanoid:Move(Vector3.zero, false)
+            return false
+        end
+        local offset = flat(point)
+        if offset.Magnitude < (final and 3 or 4) then
+            break
+        end
+        local nextStep = route[index + 1]
+        if root.Position.Y + 2 < startY and nextStep and flat(nextStep.point).Magnitude < offset.Magnitude then
+            break
+        end
+        if os.clock() > limit then
+            humanoid:Move(Vector3.zero, false)
+            return nil
+        end
+        humanoid:Move(offset.Unit, false)
+        local elapsed = frame:Wait()
+        if os.clock() - started > 0.25 and (root.Position - previous).Magnitude < 0.1 then
+            stalled += tonumber(elapsed) or 1 / 60
+            if stalled > 0.35 then
+                humanoid:Move(Vector3.zero, false)
+                return nil
+            end
+        else
+            previous, stalled = root.Position, 0
+        end
+    end
+    return true
+end
+
+local function followAtlasPlan(route, generation, character, deadline)
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local root = character and character:FindFirstChild("HumanoidRootPart")
-    if not root then
+    if not humanoid or not root then
         return false
     end
-
-    local route = atlasRoute(root.Position, targetPosition)
-    if not route then
-        return false
+    local frame = RunService.PreRender or RunService.Heartbeat
+    local function alive()
+        return navigationActive(generation, character)
+            and root.Parent ~= nil
+            and humanoid.Health > 0
+            and os.clock() < deadline
+    end
+    local function flat(point)
+        return Vector3.new(point.X - root.Position.X, 0, point.Z - root.Position.Z)
+    end
+    local function airborne()
+        local state = humanoid:GetState()
+        return humanoid.Jump or state == Enum.HumanoidStateType.Freefall or state == Enum.HumanoidStateType.Jumping
+    end
+    local function land()
+        local limit = os.clock() + 4
+        while alive() and airborne() and os.clock() < limit do
+            frame:Wait()
+        end
+        return alive()
+    end
+    local function pause(seconds)
+        local limit = os.clock() + seconds
+        while alive() and os.clock() < limit do
+            frame:Wait()
+        end
+        return alive()
+    end
+    local function steer(point, seconds, jumpWhenOff)
+        local limit = os.clock() + seconds
+        local wasAirborne, jumpedThisGrounding = airborne(), false
+        while alive() and os.clock() < limit do
+            local offset = flat(point)
+            if offset.Magnitude < 4 then
+                return true
+            end
+            if jumpWhenOff and math.abs(root.Position.Y - point.Y) > 2 then
+                local inAir = airborne()
+                if inAir then
+                    wasAirborne = true
+                elseif wasAirborne then
+                    wasAirborne, jumpedThisGrounding = false, false
+                end
+                if not inAir and humanoid.FloorMaterial ~= Enum.Material.Air and not jumpedThisGrounding then
+                    humanoid:Move(Vector3.zero, false)
+                    frame:Wait()
+                    if not alive() then
+                        return false
+                    end
+                    local aligned = flat(point)
+                    if aligned.Magnitude > 0.1 then
+                        humanoid:Move(aligned.Unit, false)
+                        frame:Wait()
+                        if alive() and not airborne() and humanoid.FloorMaterial ~= Enum.Material.Air then
+                            humanoid.Jump = true
+                            frame:Wait()
+                            humanoid.Jump = false
+                            jumpedThisGrounding = true
+                        end
+                    end
+                else
+                    humanoid:Move(offset.Unit, false)
+                end
+            else
+                humanoid:Move(offset.Unit, false)
+            end
+            frame:Wait()
+        end
+        return alive()
+    end
+    local function glide(target, seconds)
+        steer(target, seconds)
+        if not alive() then
+            return false
+        end
+        humanoid.Jump = true
+        return land()
     end
 
-    for index, nodeId in ipairs(route) do
+    local move = {
+        humanoid = humanoid, root = root, frame = frame, alive = alive, flat = flat,
+        land = land, pause = pause, steer = steer, glide = glide,
+    }
+
+    for index, step in ipairs(route) do
+        if not alive() then
+            humanoid:Move(Vector3.zero, false)
+            return false
+        end
+        local mark, point = step.mark, step.point
+        local key = step.from and (step.from .. ":" .. step.id) or step.id
+        if mark == "X" or mark == "E" or mark == "F" or mark == "H" or mark == "S" then
+            return nil, key
+        elseif mark == "D" then
+            if not pause(0.5) or not land() then
+                return false
+            end
+        elseif mark == "W" then
+            if not pause(0.2) or not steer(point, 0.2) or not steer(point + Vector3.new(0, 0, 2), 0.2) then
+                return false
+            end
+        elseif mark == "N" then
+            if not pause(0.25) then
+                return false
+            end
+            humanoid.Jump = true
+            if not steer(point, 1) or not land() then
+                return false
+            end
+        elseif mark == "M" then
+            steer(point, 2, true)
+            if not alive() then
+                return false
+            end
+            if flat(point).Magnitude >= 4 then
+                humanoid:Move(Vector3.zero, false)
+                return nil, key
+            end
+        elseif mark == "C" then
+            local landing, limit = point + Vector3.new(0, 0, 10), os.clock() + 2
+            while alive() and os.clock() < limit do
+                if humanoid:GetState() == Enum.HumanoidStateType.Landed and math.abs(root.Position.Y - landing.Y) < 2 then
+                    break
+                end
+                local offset = flat(landing)
+                if offset.Magnitude > 0.1 then
+                    humanoid.Jump = true
+                    humanoid:Move(offset.Unit, false)
+                end
+                frame:Wait()
+            end
+            if not alive() then
+                return false
+            end
+        elseif mark == "B" then
+            local misc = workspace:FindFirstChild("Decorations") and workspace.Decorations:FindFirstChild("Misc")
+            local points = misc and misc:FindFirstChild("Blue Flower 5")
+                    and { Vector3.new(227, 4, 120), "jump", Vector3.new(219, 18, 132), Vector3.new(219, 4, 150) }
+                or { Vector3.new(219, 4, 125), "jump", Vector3.new(219, 4, 150) }
+            for _, entry in ipairs(points) do
+                if entry == "jump" then
+                    if not pause(0.35) then
+                        return false
+                    end
+                    humanoid.Jump = true
+                elseif not steer(entry, 4) then
+                    return false
+                end
+            end
+        else
+            local ok = atlasWalkStep(move, route, index, point, mark)
+            if ok == false then
+                return false
+            elseif ok == nil then
+                return nil, key
+            end
+        end
+    end
+    humanoid:Move(Vector3.zero, false)
+    return true
+end
+
+local function followAtlasRoute(targetPosition, generation, character)
+    local deadline = os.clock() + 150
+    local rejected = {}
+    for _ = 1, 5 do
         if not navigationActive(generation, character) then
             return false
         end
-        local point = WalkGraph.nodes[nodeId].point
-        -- The start node may already be under the character; all other nodes use a small waypoint radius.
-        if not walkToPoint(point, generation, character, WAYPOINT_RADIUS) then
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if not root then
             return false
         end
+        local route, routeError = atlasRoute(root.Position, targetPosition, rejected)
+        if not route then
+            return false, routeError or "Atlas could not find a route to this destination"
+        end
+        local arrived, blocked = followAtlasPlan(route, generation, character, deadline)
+        if arrived ~= nil then
+            if not arrived then
+                return false, "Atlas route was interrupted"
+            end
+            -- Atlas nodes are close to the destination; finish to the exact assigned X/Z.
+            if walkToPoint(targetPosition, generation, character, ARRIVAL_RADIUS) then
+                return true
+            end
+            return false, "Atlas reached the final node but could not settle at the exact coordinates"
+        end
+        if blocked then
+            rejected[blocked] = true
+        else
+            return false, "Atlas movement step failed without a re-plannable edge"
+        end
     end
-
-    -- Finish at the exact assigned X/Z with a 1-stud radius, instead of stopping several studs short.
-    return walkToPoint(targetPosition, generation, character, ARRIVAL_RADIUS)
+    return false, "Atlas could not find an alternate route after repeated blocked steps"
 end
 
--- Roblox pathfinding is a fallback if the Atlas walking graph has no route or a waypoint is blocked.
+-- Roblox PathfindingService remains a fallback for short hive approaches if Atlas has no usable route.
 local function followRobloxPath(targetPosition, generation, character)
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -3647,8 +4014,7 @@ local function followRobloxPath(targetPosition, generation, character)
         local deadline = os.clock() + 12
         local lastIssued = 0
         while navigationActive(generation, character) and humanoid.Health > 0 and root.Parent do
-            local distance = flatOffset(root.Position, target).Magnitude
-            if distance <= WAYPOINT_RADIUS then
+            if flatOffset(root.Position, target).Magnitude <= WAYPOINT_RADIUS then
                 break
             end
             if os.clock() - lastIssued >= 1.5 then
@@ -3661,18 +4027,24 @@ local function followRobloxPath(targetPosition, generation, character)
             task.wait(0.1)
         end
     end
-
     return walkToPoint(targetPosition, generation, character, ARRIVAL_RADIUS)
 end
 
 local function navigateTo(targetPosition, generation, character, label)
     setNavigationStatus(label or "Walking")
+    local lastError
     for attempt = 1, NAV_RETRIES do
         if not navigationActive(generation, character) then
             return false
         end
-        if followAtlasRoute(targetPosition, generation, character) then
+        local reached, reason = followAtlasRoute(targetPosition, generation, character)
+        if reached then
             return true
+        end
+        lastError = reason or lastError
+        if reason and tostring(reason):find("requires 35 bees", 1, true) then
+            setNavigationStatus(tostring(reason))
+            return false
         end
         task.wait(0.2)
     end
@@ -3680,7 +4052,11 @@ local function navigateTo(targetPosition, generation, character, label)
     if not navigationActive(generation, character) then
         return false
     end
-    setNavigationStatus((label or "Walking") .. " (pathfinding fallback)")
+    if lastError then
+        setNavigationStatus((label or "Walking") .. " (Atlas: " .. tostring(lastError):sub(1, 65) .. ")")
+    else
+        setNavigationStatus((label or "Walking") .. " (pathfinding fallback)")
+    end
     return followRobloxPath(targetPosition, generation, character)
 end
 
