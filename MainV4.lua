@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.55-pair-timeout-mainv4"
+getgenv()._bhMainRelease = "2.15.56-webhooks-nectar-mainv4"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1297,7 +1297,14 @@ local Defaults = {
 	priorityvic11 = 9,
 	priorityvic12 = 10,
 	sproutpriority = {},
-	hook = "",
+	hook = "", -- legacy/general fallback used by Vicious and hourly reports unless overridden
+	hookVicious = "",
+	hookSprout = "",
+	hookPlanters = "",
+	hookWindy = "",
+	hookMondo = "",
+	hookBoss = "",
+	hookReport = "",
 	uid = "",
 	donthop = false,
 	nobackend = false,
@@ -1567,7 +1574,15 @@ local function discordWebhook(value)
 	return nil
 end
 
-local PrivateConfigKeys = { hook = true, uid = true, relay = true, dashboardurl = true, room = true, pairKey = true }
+local PrivateConfigKeys = {
+	hook = true, hookVicious = true, hookSprout = true, hookPlanters = true, hookWindy = true,
+	hookMondo = true, hookBoss = true, hookReport = true,
+	uid = true, relay = true, dashboardurl = true, room = true, pairKey = true,
+}
+local WebhookConfigKeys = {
+	general = "hook", vic = "hookVicious", spr = "hookSprout", planters = "hookPlanters",
+	wnd = "hookWindy", mon = "hookMondo", boss = "hookBoss", report = "hookReport",
+}
 
 function Logic.migrateConfig(config, input)
 	if input.windymethod == nil and input.windyhover == false then
@@ -1594,7 +1609,11 @@ function Logic.migrateConfig(config, input)
 end
 
 function Logic.cleanConfig(config)
-	config.hook = discordWebhook(config.hook) or ""
+	for key in pairs(PrivateConfigKeys) do
+		if key:match("^hook") then
+			config[key] = discordWebhook(config[key]) or ""
+		end
+	end
 	config.dashboardurl = Defaults.dashboardurl
 	config.minHopDelay = Logic.number(config.minHopDelay, 0, 0, 10)
 	config.pairWaitSeconds = Logic.number(config.pairWaitSeconds, 10, 0, 45)
@@ -4691,7 +4710,7 @@ function App:SetOption(key, value, deferSave)
 	if value == nil or (Choices[key] and not table.find(Choices[key], value)) then
 		return false
 	end
-	if key == "hook" then
+	if key:match("^hook") then
 		value = discordWebhook(value)
 		if value == nil then
 			return false
@@ -4923,7 +4942,9 @@ end
 -- Settings a preset never touches: private or per-account values (keys, webhook, room, dashboard),
 -- the account's own progress (owned planters, locked fields), device performance options and UI keys.
 Logic.PresetKeeps = {
-	hook = true, uid = true, room = true, relay = true, dashboardurl = true, hidekey = true,
+	hook = true, hookVicious = true, hookSprout = true, hookPlanters = true, hookWindy = true,
+	hookMondo = true, hookBoss = true, hookReport = true,
+	uid = true, room = true, relay = true, dashboardurl = true, hidekey = true,
 	fieldsoff = true, popups = true, dashboard = true, nobackend = true, sproutpriority = true, mode = true,
 	pairKey = true, minHopDelay = true, pairWaitSeconds = true,
 	antialag = true, lagpopups = true, hideeffects = true, hidetokens = true, honeytokens = true, hidebees = true,
@@ -6886,8 +6907,23 @@ function App:FindVicious(expectedField, unfiltered)
 	return best, bestField or thornField, bestLevel, bestGifted, thorn
 end
 
-function App:Webhook(payload)
-	local url = discordWebhook(self.Config.hook)
+function App:WebhookURL(category)
+	category = category or "general"
+	local key = WebhookConfigKeys[category]
+	local url = key and discordWebhook(self.Config[key]) or ""
+	if url and url ~= "" then
+		return url
+	end
+	-- Preserve the old single-webhook setup: Vicious and hourly reports fall back to `hook`.
+	-- Other categories stay isolated so a dedicated webhook never cross-posts unexpectedly.
+	if category == "vic" or category == "report" or category == "general" then
+		return discordWebhook(self.Config.hook) or ""
+	end
+	return ""
+end
+
+function App:Webhook(payload, category)
+	local url = self:WebhookURL(category or "general")
 	if not url or url == "" then
 		return false
 	end
@@ -6901,6 +6937,52 @@ function App:Webhook(payload)
 		Body = Http:JSONEncode(payload),
 	})
 	return response ~= nil and response.StatusCode >= 200 and response.StatusCode < 300
+end
+
+-- Category-specific activity notifications. A blank category URL disables that category,
+-- except Vicious/hourly which retain the legacy `hook` fallback for existing configurations.
+function App:SendEventWebhook(category, title, fields)
+	if self:WebhookURL(category) == "" then
+		return false
+	end
+	local displayFields = {}
+	for name, value in pairs(type(fields) == "table" and fields or {}) do
+		local kind = type(value)
+		if kind == "string" or kind == "number" or kind == "boolean" then
+			local rendered
+			if kind == "boolean" then
+				rendered = value and "Yes" or "No"
+			elseif kind == "number" and tostring(name):lower():find("duration", 1, true) then
+				rendered = ("%.1f s"):format(math.max(0, value))
+			else
+				rendered = tostring(value)
+			end
+			displayFields[#displayFields + 1] = { name = tostring(name):sub(1, 256), value = rendered:sub(1, 1024), inline = true }
+		end
+	end
+	table.sort(displayFields, function(a, b) return a.name < b.name end)
+	while #displayFields > 25 do
+		table.remove(displayFields)
+	end
+	local colors = { spr = 0xD6B32A, wnd = 0x6DAAF5, mon = 0xE67E22, boss = 0x9B59B6, planters = 0x2ECC71 }
+	local payload = {
+		embeds = {{
+			title = tostring(title or "BubbleHop event"):sub(1, 256),
+			description = ("**%s** · %s"):format(Player.Name, game.JobId ~= "" and ("Server `" .. game.JobId .. "`") or "server unknown"),
+			color = colors[category] or 0x7289DA,
+			fields = displayFields,
+			timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			footer = { text = "BubbleHop • " .. tostring(category) .. " notifications" },
+		}},
+		allowed_mentions = { parse = {} },
+	}
+	task.spawn(function()
+		local ok, sent = pcall(self.Webhook, self, payload, category)
+		if not ok or not sent then
+			pcall(self.Log, self, tostring(category) .. " webhook failed")
+		end
+	end)
+	return true
 end
 
 -- Average Stingers per hour for the current farming session. Uses session totals, including
@@ -6956,7 +7038,7 @@ end
 -- Immediate Discord notification for each confirmed Vicious defeat. `stingers` is nil when
 -- the game has not replicated the reward yet; ReconcileStingers sends a second message later.
 function App:SendViciousWebhook(level, gifted, stingers, late, note, fieldName)
-	if not discordWebhook(self.Config.hook) or self.Config.hook == "" then
+	if self:WebhookURL("vic") == "" then
 		return false
 	end
 	local session = self.Stats.s or {}
@@ -6990,7 +7072,7 @@ function App:SendViciousWebhook(level, gifted, stingers, late, note, fieldName)
 	}
 	local payload = { embeds = { embed }, allowed_mentions = { parse = {} } }
 	task.spawn(function()
-		local ok, sent = pcall(self.Webhook, self, payload)
+		local ok, sent = pcall(self.Webhook, self, payload, "vic")
 		if not ok or not sent then
 			pcall(self.Log, self, "Vicious kill webhook failed")
 		end
@@ -7113,6 +7195,9 @@ function App:ReportEmbed()
 end
 
 function App:Event(kind, title, fields)
+	if kind ~= "vic" then
+		self:SendEventWebhook(kind, title, fields)
+	end
 	if self.Config.nobackend then
 		if self.RecentLoot then
 			self.RecentLoot[kind] = nil
@@ -7146,7 +7231,7 @@ function App:Event(kind, title, fields)
 end
 
 function App:Report(scheduled)
-	if self.ReportInFlight or self.Config.hook == "" then
+	if self.ReportInFlight or self:WebhookURL("report") == "" then
 		return false
 	end
 	local now, session = os.time(), self.Stats.s
@@ -7172,7 +7257,7 @@ function App:Report(scheduled)
 		payload.allowed_mentions.users = { uid }
 	end
 	self.ReportInFlight = true
-	local ok, sent = pcall(self.Webhook, self, payload)
+	local ok, sent = pcall(self.Webhook, self, payload, "report")
 	self.ReportInFlight = false
 	if ok and sent then
 		if scheduled then
@@ -7718,7 +7803,7 @@ function App:FightVicious(monster, field, level, gifted, generation, thorn)
 	-- Where a kill's time went (the dashboard's per-kill line, see App:TakeFight): getting there, the fight, the Stinger wait.
 	self.ViciousStages = { at = os.clock(), walk = started - walkStarted, fight = defeatedAt - started, reward = os.clock() - defeatedAt }
 	self:SetStatus(gained > 0 and "Vic killed (+" .. gained .. " stingers)" or "Vic killed (stingers not shown by the game yet)")
-	if gained <= 0 and discordWebhook(self.Config.hook) and self.Config.hook ~= "" then
+	if gained <= 0 and self:WebhookURL("vic") ~= "" then
 		self.Stats.pendingVicWebhook = type(self.Stats.pendingVicWebhook) == "table" and self.Stats.pendingVicWebhook or {}
 		table.insert(self.Stats.pendingVicWebhook, {
 			level = level,
@@ -9898,7 +9983,9 @@ function Backend:DashboardState()
 		job = App.Job,
 		room = App.Config.room,
 		personalRoom = App:PersonalRoomKey(),
-		hasHook = App.Config.hook ~= "",
+		hasHook = App:WebhookURL("vic") ~= "" or App:WebhookURL("report") ~= ""
+			or App:WebhookURL("spr") ~= "" or App:WebhookURL("planters") ~= ""
+			or App:WebhookURL("wnd") ~= "" or App:WebhookURL("mon") ~= "" or App:WebhookURL("boss") ~= "",
 		health = {
 			route = tonumber(App.Stats.s.routeBlocked) or 0,
 			toy = tonumber(App.Stats.s.toyFails) or 0,
@@ -10918,7 +11005,17 @@ function App:FinishPlanterLoot(generation)
 	if (not complete or not self:BossAlive(character, generation)) and not self:LootGiveUp(pending, generation, "planter") then
 		return false
 	end
-	self:RecordLoot("planters", pending.before)
+	local gained = self:RecordLoot("planters", pending.before)
+	local lootSummary = {}
+	for item, count in pairs(gained) do
+		if count > 0 then lootSummary[#lootSummary + 1] = ("%s ×%d"):format(item, count) end
+	end
+	table.sort(lootSummary)
+	self:SendEventWebhook("planters", "Planter harvested", {
+		Planter = pending.name,
+		Field = pending.field and pending.field.Name or "Unknown",
+		Loot = #lootSummary > 0 and table.concat(lootSummary, ", ") or "No inventory drops recorded",
+	})
 	self.Stats.s.planters = Logic.number(self.Stats.s.planters, 0, 0) + 1
 	self.Stats.tplanters = Logic.number(self.Stats.tplanters, 0, 0) + 1
 	self.PendingPlanterLoot = nil
@@ -11150,7 +11247,7 @@ function App:PlantPlanters(generation, interrupt)
 			table.insert(priorities, {
 				name = nectar,
 				hours = hours[nectar] or 0,
-				priority = Logic.number(self.Config.pl[nectar .. "p"], 1, 1, 5),
+				priority = Logic.number(self.Config.pl[nectar .. "p"], Defaults.pl[nectar .. "p"], 0, 10),
 			})
 		end
 	end
@@ -11200,6 +11297,9 @@ function App:PlantPlanters(generation, interrupt)
 							owned = updated
 							occupiedFields[fieldName], occupiedTypes[selected] = true, true
 							self:Save()
+							self:SendEventWebhook("planters", "Planter placed", {
+								Planter = selected, Field = fieldName, Nectar = nectar.name,
+							})
 						else
 							self:PlanterProblem("Planter placement was not confirmed")
 							return self:IsRunning(generation)
@@ -12623,6 +12723,7 @@ local UI = {
 		utility = "rbxassetid://10747383470", -- wrench
 		priorities = "rbxassetid://10734983496", -- sliders
 		settings = "rbxassetid://10734950309", -- settings
+		webhooks = "rbxassetid://10734950309", -- webhook routing
 		close = "rbxassetid://10747384394", -- x
 		minimize = "rbxassetid://10734896206", -- minus
 		play = "rbxassetid://10734923549", -- play
@@ -14193,7 +14294,7 @@ function UI:BuildPrioritiesPage()
 	self:Slider(queueSettings, "Report expiry", "queueExpirySeconds", "", 30, 300, 15, " s")
 
 	local nectar = self:Card(page, "Planter nectar order")
-	self:Text(nectar, "Separate from hunt priorities: higher values choose that nectar's planter first when deciding what to plant. Presets set these automatically; changing a slider switches the preset to Custom.", T.Muted)
+	self:Text(nectar, "Separate from hunt priorities. Nectars below their minimum hours are considered first; among those, higher 0–10 priority wins. When none are below minimum, the nectar with fewer hours is topped up first. Presets set priorities automatically; changing a slider switches the preset to Custom.", T.Muted)
 	for _, kind in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
 		self:Slider(nectar, kind:sub(1, 1):upper() .. kind:sub(2), kind .. "p", "pl", 0, 10, 1, "")
 	end
@@ -14216,26 +14317,69 @@ function UI:BuildUtilityPage()
 	end
 end
 
-function UI:WebhookEditor(webhook)
+function UI:WebhookEditor(webhook, key, category)
 	local hookBox
-	hookBox = self:Input(webhook, "Paste Discord webhook and press Enter", nil, nil, function(text, enter)
-		hookBox.Text = ""
+	hookBox = self:Input(webhook, "Paste Discord webhook URL and press Enter", nil, nil, function(text, enter)
 		if enter and text ~= "" then
-			if not self:Set("hook", text) then
+			if not self:Set(key, text) then
 				self:Feedback("Enter a valid Discord webhook URL.", false)
 			elseif App.ConfigSaved then
 				self:Feedback("Webhook saved.", true)
 			else
 				self:Feedback("Webhook set for this run. Local save unavailable.", false)
 			end
+			hookBox.Text = ""
 		end
 	end)
 	self:WideButton(webhook, "Clear webhook", nil, function()
 		hookBox.Text = ""
-		self:Set("hook", "")
+		self:Set(key, "")
 		local saved = App.ConfigSaved == true
 		self:Feedback(saved and "Webhook cleared." or "Cleared for this run. Local save unavailable.", saved)
 	end)
+	self:WideButton(webhook, "Send test message", "accent", function()
+		task.spawn(function()
+			local payload = { embeds = {{
+				title = "BubbleHop webhook test",
+				description = ("This message confirms the **%s** webhook is connected."):format(category),
+				color = 0x5865F2,
+				timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			}}, allowed_mentions = { parse = {} } }
+			local ok, sent = pcall(App.Webhook, App, payload, category)
+			self:Feedback(ok and sent and "Test message sent." or "Test failed. Check the URL and HTTP access.", ok and sent)
+		end)
+	end, { Size = UDim2.new(1, 0, 0, 26) })
+end
+
+function UI:BuildWebhooksPage()
+	local page = self:Page("webhooks", "Webhooks", "TOOLS")
+	local card = self:Card(page, "Discord webhook routing")
+	self:Text(card, "Each event type has its own Discord destination. Leave a category empty to disable it. General is the legacy fallback for Vicious and hourly reports; dedicated Vicious or hourly URLs override it.", T.Muted)
+	local function add(title, key, category, sectionKey)
+		local section = self:Collapsible(card, function()
+			return title .. "  (" .. (App.Config[key] == "" and "not set" or "set") .. ")"
+		end, sectionKey)
+		self:WebhookEditor(section, key, category)
+	end
+	add("General / legacy fallback", "hook", "general", "webhook_general")
+	add("Vicious Bee", "hookVicious", "vic", "webhook_vicious")
+	add("Sprouts", "hookSprout", "spr", "webhook_sprouts")
+	add("Planters", "hookPlanters", "planters", "webhook_planters")
+	add("Windy Bee", "hookWindy", "wnd", "webhook_windy")
+	add("Mondo Chick", "hookMondo", "mon", "webhook_mondo")
+	add("Bosses", "hookBoss", "boss", "webhook_bosses")
+	local report = self:Collapsible(card, function()
+		return "Hourly report  (" .. (App.Config.hookReport == "" and "not set" or "set") .. ")"
+	end, "webhook_hourly")
+	self:WebhookEditor(report, "hookReport", "report")
+	self:Input(report, "Discord user ID for hourly report pings", nil, function()
+		return App.Config.uid
+	end, function(text)
+		self:Set("uid", text)
+	end)
+	self:WideButton(report, "Send hourly report now", "accent", function()
+		task.spawn(function() App:Report(false) end)
+	end, { Size = UDim2.new(1, 0, 0, 26) })
 end
 
 function UI:BuildSettingsPage()
@@ -14366,21 +14510,6 @@ function UI:BuildSettingsPage()
 	end)
 	self.FeedbackLabel = self:Text(room, "", T.Muted)
 
-	local reports = self:Card(page, "Discord reports")
-	local webhook = self:Collapsible(reports, function()
-		return "Webhook  (" .. (App.Config.hook == "" and "not set" or "set") .. ")"
-	end, "webhook")
-	self:WebhookEditor(webhook)
-	self:Input(webhook, "Discord user ID (for pings)", nil, function()
-		return App.Config.uid
-	end, function(text)
-		self:Set("uid", text)
-	end)
-	self:WideButton(webhook, "Send now", "accent", function()
-		task.spawn(function()
-			App:Report(false)
-		end)
-	end, { Size = UDim2.new(1, 0, 0, 26) })
 end
 
 function UI:RefreshConfigExport()
@@ -14607,6 +14736,7 @@ function UI:Build()
 	self:BuildBossesPage()
 	self:BuildPlantersPage()
 	self:BuildUtilityPage()
+	self:BuildWebhooksPage()
 	self:BuildSettingsPage()
 	self:BuildMonitorWindows()
 	App.UIStage = "logo"
