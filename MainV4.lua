@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.57-manual-planters-glitter"
+getgenv()._bhMainRelease = "2.15.58-planter-glitter-queue"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1320,6 +1320,8 @@ local Defaults = {
 		allowed = {},
 		fieldsoff = {},
 		ignoresmoking = false,
+		glitterAfterPlant = true, -- preserve the previous behavior for newly placed planters
+		glitterExisting = false, -- optionally glitter planters already active when scanned
 		manualMode = false,
 		manualPlanters = { "None", "None", "None" },
 		manualFields = {
@@ -1756,7 +1758,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.57-manual-planters-glitter",
+	Version = "2.15.58-planter-glitter-queue",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -10873,6 +10875,7 @@ local ManualFieldTypes = {
 	["Red Brick Field"] = true, ["White Brick Field"] = true,
 }
 local MANUAL_PLANTER_SLOTS, MANUAL_FIELD_SLOTS = 3, 5
+local PLANTER_GLITTER_COOLDOWN_SECONDS = 15 * 60 + 5 -- 15:05, shared by every planter/field
 
 function App:NormalizePlanters(options)
 	options = options or self.Config.pl
@@ -11102,18 +11105,206 @@ function App:ConfirmPlanterPlacement(previousCount, generation, timeout)
 	return updated, supported and #updated > previousCount
 end
 
-function App:UsePlanterGlitter(planterName, fieldName)
+function App:GlitterCooldownRemaining()
+	local now = os.time()
+	if self.PlanterGlitterCooldownReadAt == now then
+		return self.PlanterGlitterCooldownRemaining or 0
+	end
+	local remaining = math.max(0,
+		(tonumber(self.Stats.planterGlitterLastUsedAt) or 0) + PLANTER_GLITTER_COOLDOWN_SECONDS - now
+	)
+	-- The game's buff tile also exposes the start time. This catches a Glitter used before this
+	-- version was installed; the saved timestamp then carries the cooldown across server hops.
+	local ok, started = pcall(function()
+		if not self.BuffTile then
+			self.BuffTile = require(Storage.Gui.TileDisplay.BuffTile)
+		end
+		return self.BuffTile.GetBuffInfo("Glitter")
+	end)
+	if ok and type(started) == "number" and started > 0 then
+		local age = math.max(0, now - started)
+		local buffRemaining = math.max(0, PLANTER_GLITTER_COOLDOWN_SECONDS - age)
+		remaining = math.max(remaining, buffRemaining)
+		if started > (tonumber(self.Stats.planterGlitterLastUsedAt) or 0) then
+			self.Stats.planterGlitterLastUsedAt = started
+			self:Save()
+		end
+	end
+	self.PlanterGlitterCooldownReadAt = now
+	self.PlanterGlitterCooldownRemaining = remaining
+	return remaining
+end
+
+function App:PlanterGlitterQueue()
+	if type(self.Stats.planterGlitterQueue) ~= "table" then
+		self.Stats.planterGlitterQueue = {}
+	end
+	return self.Stats.planterGlitterQueue
+end
+
+function App:QueuePlanterGlitter(fieldName, source)
+	if type(fieldName) ~= "string" or not ManualFieldTypes[fieldName] then
+		return "Skipped (invalid field)"
+	end
+	local options = self.Config.pl
+	if (source == "new" and options.glitterAfterPlant ~= true)
+		or (source == "existing" and options.glitterExisting ~= true) then
+		return "Disabled"
+	end
+	local queue = self:PlanterGlitterQueue()
+	for _, item in ipairs(queue) do
+		if type(item) == "table" and item.field == fieldName then
+			if source == "new" and item.source ~= "new" then
+				item.source = "new" -- freshly planted targets take precedence over older queued fields
+				item.queuedAt = os.time()
+				table.sort(queue, function(a, b)
+					local ap = type(a) == "table" and a.source == "new" and 0 or 1
+					local bp = type(b) == "table" and b.source == "new" and 0 or 1
+					if ap ~= bp then return ap < bp end
+					local at, bt = tonumber(a.queuedAt) or 0, tonumber(b.queuedAt) or 0
+					return at == bt and tostring(a.field) < tostring(b.field) or at < bt
+				end)
+				self:Save()
+			end
+			return self:GlitterCooldownRemaining() > 0
+				and ("Queued (cooldown " .. tostring(math.ceil(self:GlitterCooldownRemaining())) .. "s)")
+				or "Queued"
+		end
+	end
+	queue[#queue + 1] = { field = fieldName, source = source, queuedAt = os.time() }
+	table.sort(queue, function(a, b)
+		local ap = type(a) == "table" and a.source == "new" and 0 or 1
+		local bp = type(b) == "table" and b.source == "new" and 0 or 1
+		if ap ~= bp then return ap < bp end
+		local at, bt = tonumber(a.queuedAt) or 0, tonumber(b.queuedAt) or 0
+		return at == bt and tostring(a.field) < tostring(b.field) or at < bt
+	end)
+	self:Save()
+	local remaining = self:GlitterCooldownRemaining()
+	return remaining > 0 and ("Queued (cooldown " .. tostring(math.ceil(remaining)) .. "s)") or "Queued"
+end
+
+function App:SyncPlanterGlitterQueue(owned, addExisting)
+	local queue, activeFields = self:PlanterGlitterQueue(), {}
+	for _, planter in ipairs(owned or {}) do
+		local field = self:Field(planter.Pos, true)
+		if field then activeFields[field.Name] = true end
+	end
+	local changed = false
+	for index = #queue, 1, -1 do
+		local item = queue[index]
+		local enabled = type(item) == "table" and (
+			(item.source == "new" and self.Config.pl.glitterAfterPlant == true)
+			or (item.source == "existing" and self.Config.pl.glitterExisting == true)
+		)
+		if not enabled or not activeFields[item.field] then
+			table.remove(queue, index)
+			changed = true
+		end
+	end
+	if addExisting == true and self.Config.pl.glitterExisting == true then
+		for fieldName in pairs(activeFields) do
+			local found = false
+			for _, item in ipairs(queue) do
+				if type(item) == "table" and item.field == fieldName then
+					found = true
+					break
+				end
+			end
+			if not found then
+				queue[#queue + 1] = { field = fieldName, source = "existing", queuedAt = os.time() }
+				changed = true
+			end
+		end
+	end
+	if changed then
+		table.sort(queue, function(a, b)
+			local ap = a.source == "new" and 0 or 1
+			local bp = b.source == "new" and 0 or 1
+			if ap ~= bp then return ap < bp end
+			local at, bt = tonumber(a.queuedAt) or 0, tonumber(b.queuedAt) or 0
+			return at == bt and tostring(a.field) < tostring(b.field) or at < bt
+		end)
+		self:Save()
+	end
+	return changed
+end
+
+function App:PlanterGlitterDue()
+	if not self.Config.planters then return false end
+	local queue = self:PlanterGlitterQueue()
+	if #queue == 0 then return false end
+	if os.time() < (tonumber(self.Stats.planterGlitterRetryAt) or 0) then return false end
+	for _, item in ipairs(queue) do
+		if type(item) == "table" and (
+			(item.source == "new" and self.Config.pl.glitterAfterPlant == true)
+			or (item.source == "existing" and self.Config.pl.glitterExisting == true)
+		) then
+			return self:GlitterCooldownRemaining() <= 0
+		end
+	end
+	return false
+end
+
+function App:ProcessPlanterGlitterQueue(generation, interrupt)
+	if not self.Config.planters then return self:IsRunning(generation) end
+	local queue = self:PlanterGlitterQueue()
+	if #queue == 0 or not self:PlanterGlitterDue() then return self:IsRunning(generation) end
+	if interrupt and interrupt() then return self:IsRunning(generation) end
 	local inventory = self:Inventory(true)
 	if (tonumber(inventory.Glitter) or 0) < 1 then
-		return "Not used (no Glitter in inventory)"
+		self.Stats.planterGlitterRetryAt = os.time() + 30
+		self:Save()
+		return self:IsRunning(generation)
+	end
+	local owned, supported = self:OwnedPlanters()
+	if not supported then
+		self.Stats.planterGlitterRetryAt = os.time() + 30
+		self:Save()
+		return self:IsRunning(generation)
+	end
+	self:SyncPlanterGlitterQueue(owned, false)
+	queue = self:PlanterGlitterQueue()
+	local target = queue[1]
+	if not target then return self:IsRunning(generation) end
+	local zones = workspace:FindFirstChild("FlowerZones")
+	local field = zones and zones:FindFirstChild(target.field)
+	if not field then
+		table.remove(queue, 1)
+		self:Save()
+		return self:IsRunning(generation)
+	end
+	if interrupt and interrupt() then return self:IsRunning(generation) end
+	self:SetStatus("Using Glitter at " .. target.field)
+	if not self:GoToField(field, generation, interrupt) or not self.Config.planters then
+		self.Stats.planterGlitterRetryAt = os.time() + 15
+		self:Save()
+		return self:IsRunning(generation)
+	end
+	-- Re-check both cooldown and inventory after walking; another task or account-side action may
+	-- have consumed Glitter while this target was waiting in the queue.
+	if self:GlitterCooldownRemaining() > 0 then return self:IsRunning(generation) end
+	inventory = self:Inventory(true)
+	if (tonumber(inventory.Glitter) or 0) < 1 then
+		self.Stats.planterGlitterRetryAt = os.time() + 30
+		self:Save()
+		return self:IsRunning(generation)
 	end
 	local ok, result = self:Remote("PlayerActivesCommand", { Name = "Glitter" })
 	if ok and result ~= false then
-		self:Log(("Used Glitter 1 second after placing %s at %s"):format(tostring(planterName), tostring(fieldName)))
-		return "Used"
+		self.Stats.planterGlitterLastUsedAt = os.time()
+		self.Stats.planterGlitterRetryAt = nil
+		table.remove(queue, 1)
+		self.PlanterGlitterCooldownReadAt = nil
+		self:Save()
+		self:Log(("Used Glitter for planted planter at %s; next use in 15:05"):format(target.field))
+		self:SendEventWebhook("planters", "Planter Glitter used", { Field = target.field, QueueRemaining = #queue })
+	else
+		self.Stats.planterGlitterRetryAt = os.time() + 15
+		self:Save()
+		self:Log("Glitter activation failed at " .. tostring(target.field) .. ": " .. tostring(result))
 	end
-	self:Log("Glitter activation failed after planter placement: " .. tostring(result))
-	return "Activation failed"
+	return self:IsRunning(generation)
 end
 
 function App:PlanterDefinition(name)
@@ -11433,7 +11624,7 @@ function App:PlantManualPlanters(generation, interrupt)
 					task.wait(1)
 					local updated, placed = self:ConfirmPlanterPlacement(#owned, generation, 1.5)
 					if placed then
-						local glitterStatus = self:UsePlanterGlitter(planterName, selectedFieldName)
+						local glitterStatus = self:QueuePlanterGlitter(selectedFieldName, "new")
 						owned = updated
 						occupiedFields[selectedFieldName], occupiedTypes[planterName] = true, true
 						cursor.next = selectedIndex % MANUAL_FIELD_SLOTS + 1
@@ -11546,7 +11737,7 @@ function App:PlantPlanters(generation, interrupt)
 						task.wait(1)
 						local updated, placed = self:ConfirmPlanterPlacement(#owned, generation, 1.5)
 						if placed then
-							local glitterStatus = self:UsePlanterGlitter(selected, fieldName)
+							local glitterStatus = self:QueuePlanterGlitter(fieldName, "new")
 							owned = updated
 							occupiedFields[fieldName], occupiedTypes[selected] = true, true
 							self:Save()
@@ -11574,7 +11765,7 @@ function App:PlantPlanters(generation, interrupt)
 end
 
 function App:ManagePlanters(generation, interrupt)
-	-- OFF means no planter collection, loot sweep, or placement.
+	-- OFF means no planter collection, loot sweep, placement, or Glitter actions.
 	if not self.Config.planters then
 		self.PendingPlanterLoot = nil
 		return self:IsRunning(generation)
@@ -11582,19 +11773,30 @@ function App:ManagePlanters(generation, interrupt)
 	if not self:FinishPlanterLoot(generation) then
 		return false
 	end
-	if os.clock() < (self.NextPlanterCheck or 0) or self:BackoffLeft("planters") > 0 then
+	-- A queued Glitter gets its own scheduler wake-up at cooldown expiry. Do not make the normal
+	-- harvest/plant pass run early just because Glitter became available.
+	if os.clock() < (self.NextPlanterCheck or 0) then
+		if self:PlanterGlitterDue() then
+			return self:ProcessPlanterGlitterQueue(generation, interrupt)
+		end
+		return self:IsRunning(generation)
+	end
+	if self:BackoffLeft("planters") > 0 then
+		if self:PlanterGlitterDue() then
+			return self:ProcessPlanterGlitterQueue(generation, interrupt)
+		end
 		return self:IsRunning(generation)
 	end
 	self.NextPlanterCheck = os.clock() + 5
 	local owned, supported = self:OwnedPlanters()
 	if not supported then
-		-- Some executors cannot read planter data. Only worth mentioning when planters are on.
 		if self.Config.planters then
 			self:PlanterProblem("Planters need an executor with upvalue inspection; skipping planters")
 		end
 		self.NextPlanterCheck = os.clock() + 300
 		return self:IsRunning(generation)
 	end
+	self:SyncPlanterGlitterQueue(owned, true)
 	if self.Config.pl.manualMode then
 		self:SyncManualPlanterQueueCursors(owned)
 	end
@@ -11602,7 +11804,17 @@ function App:ManagePlanters(generation, interrupt)
 	if result ~= nil then
 		return result
 	end
-	return self:PlantPlanters(generation, interrupt)
+	local planted = self:PlantPlanters(generation, interrupt)
+	if not planted or not self:IsRunning(generation) then
+		return planted
+	end
+	-- The pass may have harvested/placed planters; re-read ownership so stale queue entries are
+	-- removed and newly planted targets are retained. Exactly one Glitter can be used per 15:05.
+	local refreshed, canRead = self:OwnedPlanters()
+	if canRead then
+		self:SyncPlanterGlitterQueue(refreshed, false)
+	end
+	return self:ProcessPlanterGlitterQueue(generation, interrupt)
 end
 
 local Bosses = {
@@ -13166,6 +13378,10 @@ function UI:Set(key, value, group, deferSave)
 			App.Config.pl.preset = "Custom"
 		end
 	end
+	if key == "glitterAfterPlant" or key == "glitterExisting" then
+		App.NextPlanterCheck = 0
+		App.Stats.lastRoutineCheck = 0 -- wake maintenance so the new choice is scanned promptly
+	end
 	if not deferSave then
 		App:Save()
 		App:RefreshControls()
@@ -14568,6 +14784,11 @@ function UI:BuildPlantersPage()
 	self:Toggle(harvest, "Harvest after time", "harvesttime", "pl")
 	self:Slider(harvest, "Time to harvest", "timetoharvest", "pl", 1, 6, 1, "h")
 	self:Toggle(harvest, "Don't harvest smoking", "ignoresmoking", "pl")
+
+	local glitter = self:Card(page, "Planter Glitter")
+	self:Text(glitter, "Glitter has one shared 15:05 cooldown. Targets stay queued while the cooldown is active and are handled at the first safe scheduler opportunity after it expires.", T.Muted)
+	self:Toggle(glitter, "Glitter after placing a new planter", "glitterAfterPlant", "pl")
+	self:Toggle(glitter, "Glitter already planted planters", "glitterExisting", "pl")
 end
 
 function UI:BuildPrioritiesPage()
@@ -15687,7 +15908,7 @@ function App:SchedulerState(ran)
 		looking = self.Take ~= nil and os.clock() - self.Take.arrived < TAKE_LOOK_SECONDS,
 		event = event and event.kind, eventPriority = eventPriority, eventStar = eventStar,
 		forceReport = self.ForceNextReport == true,
-		routineDue = now - last >= ROUTINE_INTERVAL,
+		routineDue = now - last >= ROUTINE_INTERVAL or self:PlanterGlitterDue(),
 		choresRan = ran.chores, bossesRan = ran.bosses, targetInfo = target, eventInfo = event,
 	}
 end
@@ -15816,6 +16037,21 @@ end
 function App:RunScheduled(generation)
 	if not self:ArriveRun(generation) then
 		return
+	end
+	-- Do one planter/harvest/plant scan immediately after the first successful execution in this
+	-- server. The regular maintenance cadence and five-second NextPlanterCheck gate remain unchanged.
+	if self.Config.planters then
+		self.NextPlanterCheck = 0
+		self.ActiveTask = "planters"
+		local function reportReady()
+			return self.Config.room ~= "" and Backend:NextEvent() ~= nil
+		end
+		local ok, result = xpcall(self.ManagePlanters, debug.traceback, self, generation, reportReady)
+		self.ActiveTask = nil
+		if not ok then
+			self:Log("Initial planter pass failed: " .. tostring(result))
+			self:PlanterProblem("Initial planter pass failed; retrying on the normal schedule")
+		end
 	end
 	self:ResumeTaskRecord()
 	local ran = {}
