@@ -1283,9 +1283,10 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	-- Re-run the same three-line loader after teleport: same room key, webhook, and
 	-- the one pinned Vicious-Hop search.lua URL. No second repository or local boot file.
 	local teleportLoader = string.format(
-		"getgenv().room_key = %q\ngetgenv().webhook = %q\nloadstring(game:HttpGet(%q))()",
+		"getgenv().room_key = %q\ngetgenv().webhook = %q\ngetgenv().delay = %s\nloadstring(game:HttpGet(%q))()",
 		self.Room,
 		self.Webhook,
+		tostring(self.HopDelay or 0),
 		SOURCE_URL
 	)
 	local queued, queueError = pcall(Queue, teleportLoader)
@@ -1330,6 +1331,14 @@ function Searcher:Hop(destination, findings, notifiedWhileHolding)
 	self:Save(PREFIX .. ".session.json", self.Session)
 	self.TeleportFailed = false
 	self.TeleportError = nil
+	local hopDelay = tonumber(self.HopDelay) or 0
+	if hopDelay > 0 then
+		self.Status = ("Waiting %.1f seconds before hopping"):format(hopDelay)
+		task.wait(hopDelay)
+	end
+	if not self:Active() or not self.Running then
+		return
+	end
 	self.Status = target and "Joining selected server" or "Requesting Roblox matchmaking"
 	local callOk, callError = pcall(function()
 		if target then
@@ -1562,6 +1571,11 @@ if Env.BubbleHop and type(Env.BubbleHop.Unload) == "function" then
 	Env.BubbleHop:Unload()
 end
 Searcher.Room, Searcher.Webhook = room, hook
+local configuredDelay = tonumber(Env.delay)
+if type(configuredDelay) ~= "number" or configuredDelay ~= configuredDelay or configuredDelay == math.huge or configuredDelay == -math.huge then
+	configuredDelay = 0
+end
+Searcher.HopDelay = math.clamp(configuredDelay, 0, 3600)
 Env.BubbleHopSearcher = Searcher
 Searcher.Fields = workspace:WaitForChild("FlowerZones", 20)
 if not Searcher.Fields then
