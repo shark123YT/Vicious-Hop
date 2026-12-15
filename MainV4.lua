@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.58-planter-glitter-queue"
+getgenv()._bhMainRelease = "2.15.59-planter-glitter-status-webhooks"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1322,6 +1322,9 @@ local Defaults = {
 		ignoresmoking = false,
 		glitterAfterPlant = true, -- preserve the previous behavior for newly placed planters
 		glitterExisting = false, -- optionally glitter planters already active when scanned
+		planterWebhookEvents = true, -- preserve existing planted/collected event notifications
+		planterWebhookStatus = false, -- optional periodic snapshot of active planters
+		planterWebhookInterval = 5, -- minutes, clamped to 1..10
 		manualMode = false,
 		manualPlanters = { "None", "None", "None" },
 		manualFields = {
@@ -1758,7 +1761,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.58-planter-glitter-queue",
+	Version = "2.15.59-planter-glitter-status-webhooks",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -6951,6 +6954,9 @@ end
 -- Category-specific activity notifications. A blank category URL disables that category,
 -- except Vicious/hourly which retain the legacy `hook` fallback for existing configurations.
 function App:SendEventWebhook(category, title, fields)
+	if category == "planters" and self.Config.pl.planterWebhookEvents ~= true then
+		return false
+	end
 	if self:WebhookURL(category) == "" then
 		return false
 	end
@@ -10888,6 +10894,7 @@ function App:NormalizePlanters(options)
 	end
 	options.harvestat = Logic.number(options.harvestat, 100, 1, 100)
 	options.timetoharvest = Logic.number(options.timetoharvest, 2, 1, 6)
+	options.planterWebhookInterval = Logic.number(options.planterWebhookInterval, 5, 1, 10)
 	if not table.find(PlanterChoices.preset, options.preset) then
 		options.preset = "Custom"
 	end
@@ -11194,7 +11201,7 @@ function App:SyncPlanterGlitterQueue(owned, addExisting)
 	for index = #queue, 1, -1 do
 		local item = queue[index]
 		local enabled = type(item) == "table" and (
-			(item.source == "new" and self.Config.pl.glitterAfterPlant == true)
+			(item.source == "new" and self.Config.planters == true and self.Config.pl.glitterAfterPlant == true)
 			or (item.source == "existing" and self.Config.pl.glitterExisting == true)
 		)
 		if not enabled or not activeFields[item.field] then
@@ -11230,24 +11237,38 @@ function App:SyncPlanterGlitterQueue(owned, addExisting)
 	return changed
 end
 
-function App:PlanterGlitterDue()
-	if not self.Config.planters then return false end
+function App:PlanterGlitterPending()
 	local queue = self:PlanterGlitterQueue()
-	if #queue == 0 then return false end
-	if os.time() < (tonumber(self.Stats.planterGlitterRetryAt) or 0) then return false end
+	if #queue == 0 or os.time() < (tonumber(self.Stats.planterGlitterRetryAt) or 0) then
+		return false
+	end
 	for _, item in ipairs(queue) do
 		if type(item) == "table" and (
-			(item.source == "new" and self.Config.pl.glitterAfterPlant == true)
+			(item.source == "new" and self.Config.planters == true and self.Config.pl.glitterAfterPlant == true)
 			or (item.source == "existing" and self.Config.pl.glitterExisting == true)
 		) then
-			return self:GlitterCooldownRemaining() <= 0
+			return true
 		end
 	end
 	return false
 end
 
+function App:ScanExistingPlantersForGlitter()
+	if self.Config.pl.glitterExisting ~= true then
+		return false
+	end
+	local owned, supported = self:OwnedPlanters()
+	if not supported then
+		return false
+	end
+	return self:SyncPlanterGlitterQueue(owned, true)
+end
+
+function App:PlanterGlitterDue()
+	return self:PlanterGlitterPending() and self:GlitterCooldownRemaining() <= 0
+end
+
 function App:ProcessPlanterGlitterQueue(generation, interrupt)
-	if not self.Config.planters then return self:IsRunning(generation) end
 	local queue = self:PlanterGlitterQueue()
 	if #queue == 0 or not self:PlanterGlitterDue() then return self:IsRunning(generation) end
 	if interrupt and interrupt() then return self:IsRunning(generation) end
@@ -11276,7 +11297,9 @@ function App:ProcessPlanterGlitterQueue(generation, interrupt)
 	end
 	if interrupt and interrupt() then return self:IsRunning(generation) end
 	self:SetStatus("Using Glitter at " .. target.field)
-	if not self:GoToField(field, generation, interrupt) or not self.Config.planters then
+	local glitterStillEnabled = (target.source == "existing" and self.Config.pl.glitterExisting == true)
+		or (target.source == "new" and self.Config.planters == true and self.Config.pl.glitterAfterPlant == true)
+	if not self:GoToField(field, generation, interrupt) or not glitterStillEnabled then
 		self.Stats.planterGlitterRetryAt = os.time() + 15
 		self:Save()
 		return self:IsRunning(generation)
@@ -11305,6 +11328,64 @@ function App:ProcessPlanterGlitterQueue(generation, interrupt)
 		self:Log("Glitter activation failed at " .. tostring(target.field) .. ": " .. tostring(result))
 	end
 	return self:IsRunning(generation)
+end
+
+function App:MaybeSendPlanterStatusWebhook()
+	local options = self.Config.pl
+	if not self.Running or options.planterWebhookStatus ~= true or self:WebhookURL("planters") == "" then
+		return false
+	end
+	local now = os.time()
+	if now < (tonumber(self.Stats.planterStatusWebhookRetryAt) or 0) then
+		return false
+	end
+	local interval = Logic.number(options.planterWebhookInterval, 5, 1, 10) * 60
+	local last = tonumber(self.Stats.planterStatusWebhookAt) or 0
+	if now - last < interval then
+		return false
+	end
+	local owned, supported = self:OwnedPlanters()
+	if not supported then
+		return false -- wait until the game exposes the owned-planter table
+	end
+	local fields = {}
+	for index, planter in ipairs(owned) do
+		local field = self:Field(planter.Pos, true)
+		local growth = Logic.number(planter.GrowthPercent, 0, 0, 1) * 100
+		local smoking = self:PlanterSmoking(planter)
+		fields[#fields + 1] = {
+			name = ("Planter %d — %s"):format(index, self:PlanterName(planter)):sub(1, 256),
+			value = ("Field: **%s**\nGrowth: **%.1f%%**\nSmoking: **%s**"):format(
+				field and field.Name or "Unknown", growth, smoking and "Yes" or "No"
+			),
+			inline = true,
+		}
+	end
+	if #fields == 0 then
+		fields[1] = { name = "Active planters", value = "No owned active planters found.", inline = false }
+	end
+	local payload = {
+		embeds = {{
+			title = "Current planter status",
+			description = ("**%s** · %d/3 active planters"):format(Player.Name, #owned),
+			color = 0x2ECC71,
+			fields = fields,
+			timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			footer = { text = "BubbleHop • planter status" },
+		}},
+		allowed_mentions = { parse = {} },
+	}
+	local ok, sent = pcall(self.Webhook, self, payload, "planters")
+	if ok and sent then
+		self.Stats.planterStatusWebhookAt = now
+		self.Stats.planterStatusWebhookRetryAt = nil
+		self:Save()
+		return true
+	end
+	self.Stats.planterStatusWebhookRetryAt = now + 60
+	self:Save()
+	self:Log("Planter status webhook failed; retrying in 60 seconds")
+	return false
 end
 
 function App:PlanterDefinition(name)
@@ -11765,10 +11846,15 @@ function App:PlantPlanters(generation, interrupt)
 end
 
 function App:ManagePlanters(generation, interrupt)
-	-- OFF means no planter collection, loot sweep, placement, or Glitter actions.
+	-- Existing-planter Glitter is independent of harvesting/placement automation. This lets a user
+	-- start BubbleHop solely to Glitter planters that were already active before the script started.
 	if not self.Config.planters then
 		self.PendingPlanterLoot = nil
-		return self:IsRunning(generation)
+		if self.Config.pl.glitterExisting ~= true then
+			return self:IsRunning(generation)
+		end
+		self:ScanExistingPlantersForGlitter()
+		return self:ProcessPlanterGlitterQueue(generation, interrupt)
 	end
 	if not self:FinishPlanterLoot(generation) then
 		return false
@@ -13382,6 +13468,11 @@ function UI:Set(key, value, group, deferSave)
 		App.NextPlanterCheck = 0
 		App.Stats.lastRoutineCheck = 0 -- wake maintenance so the new choice is scanned promptly
 	end
+	if key == "planterWebhookStatus" and value == true then
+		local interval = Logic.number(App.Config.pl.planterWebhookInterval, 5, 1, 10) * 60
+		App.Stats.planterStatusWebhookAt = os.time() - interval
+		App.Stats.planterStatusWebhookRetryAt = nil
+	end
 	if not deferSave then
 		App:Save()
 		App:RefreshControls()
@@ -14884,6 +14975,14 @@ function UI:BuildWebhooksPage()
 			return title .. "  (" .. (App.Config[key] == "" and "not set" or "set") .. ")"
 		end, sectionKey)
 		self:WebhookEditor(section, key, category)
+		if category == "planters" then
+			self:Toggle(section, "Send event messages (planted / collected / Glitter)", "planterWebhookEvents", "pl")
+			self:Toggle(section, "Send periodic current-planter status", "planterWebhookStatus", "pl")
+			local interval = self:Slider(section, "Status report interval", "planterWebhookInterval", "pl", 1, 10, 1, " min")
+			self:Visible(interval, function()
+				return App.Config.pl.planterWebhookStatus == true
+			end)
+		end
 	end
 	add("General / legacy fallback", "hook", "general", "webhook_general")
 	add("Vicious Bee", "hookVicious", "vic", "webhook_vicious")
@@ -16040,7 +16139,7 @@ function App:RunScheduled(generation)
 	end
 	-- Do one planter/harvest/plant scan immediately after the first successful execution in this
 	-- server. The regular maintenance cadence and five-second NextPlanterCheck gate remain unchanged.
-	if self.Config.planters then
+	if self.Config.planters or self.Config.pl.glitterExisting == true then
 		self.NextPlanterCheck = 0
 		self.ActiveTask = "planters"
 		local function reportReady()
@@ -16486,15 +16585,30 @@ function App:StartWorkers()
 	table.insert(
 		self.Workers,
 		task.spawn(function()
+			local nextExistingScan = 0
 			while self:OwnsClient() do
 				local ok, message = pcall(function()
 					self:UpdateUI()
 					if os.clock() - self.LastSave >= 10 then
 						self:Save()
 					end
+					if self.Running then
+						-- Re-scan existing planters until the owned-planter table is available, then keep
+						-- the queue synchronized without moving the character from this background worker.
+						if self.Config.pl.glitterExisting == true and os.clock() >= nextExistingScan then
+							self:ScanExistingPlantersForGlitter()
+							nextExistingScan = os.clock() + 5
+						end
+						-- The scheduler only starts the Glitter task when a safe chores turn is available.
+						-- Resetting the routine marker at cooldown expiry avoids waiting for the normal 10-minute turn.
+						if self:PlanterGlitterPending() and self:GlitterCooldownRemaining() <= 0 then
+							self.Stats.lastRoutineCheck = 0
+						end
+						self:MaybeSendPlanterStatusWebhook()
+					end
 				end)
 				if not ok then
-					self:Log("UI update failed " .. tostring(message))
+					self:Log("UI/planter monitor failed " .. tostring(message))
 				end
 				task.wait(1)
 			end
