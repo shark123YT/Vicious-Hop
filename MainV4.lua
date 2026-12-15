@@ -1,4 +1,4 @@
-getgenv()._bhMainRelease = "2.15.56-webhooks-nectar-mainv4"
+getgenv()._bhMainRelease = "2.15.57-manual-planters-glitter"
 -- BubbleHop readable rebuild, based on the supplied BubbleHop, Vic Hop, and Atlas sources.
 -- All script updates and post-teleport reloads are pinned to this one canonical GitHub source.
 -- No local/previous-build fallback is executed. No key system or external UI loader.
@@ -1320,6 +1320,13 @@ local Defaults = {
 		allowed = {},
 		fieldsoff = {},
 		ignoresmoking = false,
+		manualMode = false,
+		manualPlanters = { "None", "None", "None" },
+		manualFields = {
+			{ "None", "None", "None", "None", "None" },
+			{ "None", "None", "None", "None", "None" },
+			{ "None", "None", "None", "None", "None" },
+		},
 		harvestpct = false,
 		harvestat = 100,
 		harvesttime = true,
@@ -1749,7 +1756,7 @@ function Logic.configPatch(input, base)
 end
 
 local App = {
-	Version = "2.15.55-pair-timeout-mainv4",
+	Version = "2.15.57-manual-planters-glitter",
 	Marker = SOURCE_MARKER,
 	Job = game.JobId,
 	Alive = true,
@@ -10848,6 +10855,25 @@ local PlanterHours = table.clone(PlanterRank)
 PlanterHours["Paper Planter"], PlanterHours["Ticket Planter"] = 1, 2
 PlanterHours["Sticker Planter"], PlanterHours["Festive Planter"] = 3, 4
 
+local ManualPlanterTypes = {
+	["Paper Planter"] = true, ["Ticket Planter"] = true, ["Sticker Planter"] = true,
+	["Festive Planter"] = true, ["Plastic Planter"] = true, ["Candy Planter"] = true,
+	["Red Clay Planter"] = true, ["Blue Clay Planter"] = true, ["Tacky Planter"] = true,
+	["Pesticide Planter"] = true, ["Petal Planter"] = true, ["Heat-Treated Planter"] = true,
+	["Hydroponic Planter"] = true, ["The Planter Of Plenty"] = true,
+}
+local ManualFieldTypes = {
+	["Sunflower Field"] = true, ["Dandelion Field"] = true, ["Mushroom Field"] = true,
+	["Blue Flower Field"] = true, ["Clover Field"] = true, ["Spider Field"] = true,
+	["Strawberry Field"] = true, ["Bamboo Field"] = true, ["Pineapple Patch"] = true,
+	["Stump Field"] = true, ["Cactus Field"] = true, ["Pumpkin Patch"] = true,
+	["Pine Tree Forest"] = true, ["Rose Field"] = true, ["Mountain Top Field"] = true,
+	["Pepper Patch"] = true, ["Coconut Field"] = true, ["Ant Field"] = true,
+	["Blue Brick Field"] = true, ["Hub Field"] = true, ["Mixed Brick Field"] = true,
+	["Red Brick Field"] = true, ["White Brick Field"] = true,
+}
+local MANUAL_PLANTER_SLOTS, MANUAL_FIELD_SLOTS = 3, 5
+
 function App:NormalizePlanters(options)
 	options = options or self.Config.pl
 	for key, default in pairs(Defaults.pl) do
@@ -10876,19 +10902,61 @@ function App:NormalizePlanters(options)
 			options.fieldsoff[name] = nil
 		end
 	end
+	if type(options.manualPlanters) ~= "table" then
+		options.manualPlanters = table.clone(Defaults.pl.manualPlanters)
+	end
+	if type(options.manualFields) ~= "table" then
+		options.manualFields = table.clone(Defaults.pl.manualFields)
+	end
+	for slot = 1, MANUAL_PLANTER_SLOTS do
+		local planterName = options.manualPlanters[slot]
+		if type(planterName) ~= "string" or (planterName ~= "None" and not ManualPlanterTypes[planterName]) then
+			options.manualPlanters[slot] = "None"
+		end
+		if type(options.manualFields[slot]) ~= "table" then
+			options.manualFields[slot] = table.clone(Defaults.pl.manualFields[slot])
+		end
+		for fieldIndex = 1, MANUAL_FIELD_SLOTS do
+			local fieldName = options.manualFields[slot][fieldIndex]
+			if type(fieldName) ~= "string" or (fieldName ~= "None" and not ManualFieldTypes[fieldName]) then
+				options.manualFields[slot][fieldIndex] = "None"
+			end
+		end
+	end
 end
 
 function App:PlanterReady()
 	local options = self.Config.pl
-	if next(options.allowed) == nil then
-		return false, "Pick at least one planter"
-	end
-	local selected = false
-	for nectar in pairs(NectarFields) do
-		selected = selected or options[nectar] == true
-	end
-	if not selected then
-		return false, "Pick at least one nectar"
+	if options.manualMode then
+		local configured = 0
+		local seen = {}
+		for slot = 1, MANUAL_PLANTER_SLOTS do
+			local planterName = options.manualPlanters[slot]
+			if planterName ~= "None" and ManualPlanterTypes[planterName] and not seen[planterName] then
+				seen[planterName] = true
+				for fieldIndex = 1, MANUAL_FIELD_SLOTS do
+					local fieldName = options.manualFields[slot][fieldIndex]
+					if fieldName ~= "None" and ManualFieldTypes[fieldName] then
+						configured += 1
+						break
+					end
+				end
+			end
+		end
+		if configured == 0 then
+			return false, "Choose a manual planter and add at least one field to its queue"
+		end
+	else
+		if next(options.allowed) == nil then
+			return false, "Pick at least one planter"
+		end
+		local selected = false
+		for nectar in pairs(NectarFields) do
+			selected = selected or options[nectar] == true
+		end
+		if not selected then
+			return false, "Pick at least one nectar"
+		end
 	end
 	if not options.harvestpct and not options.harvesttime then
 		return false, "Pick a harvest rule"
@@ -10965,9 +11033,9 @@ function App:OwnedPlanters()
 	return owned, true
 end
 
-function App:PlanterInventory()
+function App:PlanterInventory(fresh)
 	local result = {}
-	local inventory = self:Inventory()
+	local inventory = self:Inventory(fresh == true)
 	for eggKey, eggType in pairs(self.EggTypes or {}) do
 		if
 			type(eggType) == "table"
@@ -11022,6 +11090,30 @@ function App:FinishPlanterLoot(generation)
 	self:Save()
 	self:Log("Harvested " .. pending.name)
 	return true
+end
+
+function App:ConfirmPlanterPlacement(previousCount, generation, timeout)
+	local updated, supported = self:OwnedPlanters()
+	local deadline = os.clock() + (timeout or 1.5)
+	while supported and #updated <= previousCount and self:IsRunning(generation) and os.clock() < deadline do
+		task.wait(0.2)
+		updated, supported = self:OwnedPlanters()
+	end
+	return updated, supported and #updated > previousCount
+end
+
+function App:UsePlanterGlitter(planterName, fieldName)
+	local inventory = self:Inventory(true)
+	if (tonumber(inventory.Glitter) or 0) < 1 then
+		return "Not used (no Glitter in inventory)"
+	end
+	local ok, result = self:Remote("PlayerActivesCommand", { Name = "Glitter" })
+	if ok and result ~= false then
+		self:Log(("Used Glitter 1 second after placing %s at %s"):format(tostring(planterName), tostring(fieldName)))
+		return "Used"
+	end
+	self:Log("Glitter activation failed after planter placement: " .. tostring(result))
+	return "Activation failed"
 end
 
 function App:PlanterDefinition(name)
@@ -11215,7 +11307,160 @@ function App:HarvestPlanters(owned, generation, interrupt)
 	return nil
 end
 
--- Places planters for the nectars that need them most, up to three.
+-- Keeps each manual slot's place in its own five-field rotation across hops/reloads.
+-- If a matching planter is already active on a field in that slot's queue, resume after that field.
+function App:ManualPlanterQueueCursor(slot, planterName, fields, owned)
+	local all = type(self.Stats.planterQueueCursor) == "table" and self.Stats.planterQueueCursor or {}
+	self.Stats.planterQueueCursor = all
+	local key = tostring(slot)
+	local signature = table.concat(fields, "\31")
+	local state = all[key]
+	local changed = false
+	if type(state) ~= "table" or state.planter ~= planterName or state.signature ~= signature then
+		state = { planter = planterName, signature = signature, next = 1 }
+		all[key] = state
+		changed = true
+	end
+	local nextIndex = math.clamp(math.floor(tonumber(state.next) or 1), 1, MANUAL_FIELD_SLOTS)
+	for _, planter in ipairs(owned) do
+		if self:PlanterName(planter) == planterName then
+			local currentField = self:Field(planter.Pos, true)
+			if currentField then
+				for fieldIndex = 1, MANUAL_FIELD_SLOTS do
+					if fields[fieldIndex] ~= "None" and fields[fieldIndex] == currentField.Name then
+						local after = fieldIndex % MANUAL_FIELD_SLOTS + 1
+						if state.next ~= after then
+							state.next = after
+							changed = true
+						end
+						nextIndex = after
+						break
+					end
+				end
+			end
+		end
+	end
+	state.next = nextIndex
+	return state, changed
+end
+
+-- Run before harvesting: a planter may already be ready on a queued field when manual mode is enabled.
+-- Save that field's successor before HarvestPlanters removes it from the owned list.
+function App:SyncManualPlanterQueueCursors(owned)
+	if not self.Config.pl.manualMode then
+		return false
+	end
+	local seen, changed = {}, false
+	for slot = 1, MANUAL_PLANTER_SLOTS do
+		local planterName = self.Config.pl.manualPlanters[slot]
+		if planterName ~= "None" and ManualPlanterTypes[planterName] and not seen[planterName] then
+			seen[planterName] = true
+			local _, updated = self:ManualPlanterQueueCursor(slot, planterName, self.Config.pl.manualFields[slot], owned)
+			changed = changed or updated
+		end
+	end
+	if changed then
+		self:Save()
+	end
+	return changed
+end
+
+-- Manual mode places each configured planter type once, in slot order, and can fill all free
+-- planter spaces in one pass. Each slot rotates only through its own ordered five-field queue.
+function App:PlantManualPlanters(generation, interrupt)
+	local function yield()
+		return not self.Config.planters or (interrupt ~= nil and interrupt())
+	end
+	local owned = self:OwnedPlanters()
+	if #owned >= 3 or not self:IsRunning(generation) then
+		return self:IsRunning(generation)
+	end
+	local occupiedFields, occupiedTypes = {}, {}
+	for _, planter in ipairs(owned) do
+		local field = self:Field(planter.Pos, true)
+		if field then occupiedFields[field.Name] = true end
+		occupiedTypes[self:PlanterName(planter)] = true
+	end
+	local inventory = self:PlanterInventory(true)
+	local seenTypes = {}
+	for slot = 1, MANUAL_PLANTER_SLOTS do
+		if yield() then
+			return self:IsRunning(generation)
+		end
+		if #owned >= 3 or not self:IsRunning(generation) then
+			break
+		end
+		local planterName = self.Config.pl.manualPlanters[slot]
+		if planterName ~= "None" and ManualPlanterTypes[planterName] and not seenTypes[planterName] then
+			seenTypes[planterName] = true
+			local fields = self.Config.pl.manualFields[slot]
+			local cursor, cursorChanged = self:ManualPlanterQueueCursor(slot, planterName, fields, owned)
+			if cursorChanged then
+				self:Save()
+			end
+			if not occupiedTypes[planterName] and inventory[planterName]
+				and (tonumber(inventory[planterName].count) or 0) > 0
+			then
+				local selectedField, selectedFieldName, selectedIndex
+				local zones = workspace:FindFirstChild("FlowerZones")
+				for offset = 0, MANUAL_FIELD_SLOTS - 1 do
+					local fieldIndex = ((cursor.next - 1 + offset) % MANUAL_FIELD_SLOTS) + 1
+					local fieldName = fields[fieldIndex]
+					if fieldName ~= "None" and not occupiedFields[fieldName] and not self.Config.pl.fieldsoff[fieldName] then
+						local field = zones and zones:FindFirstChild(fieldName)
+						if field and self:FieldAllowed(field, self.Config.pl.fieldsoff) then
+							selectedField, selectedFieldName, selectedIndex = field, fieldName, fieldIndex
+							break
+						end
+					end
+				end
+				if selectedField then
+					if yield() then
+						return self:IsRunning(generation)
+					end
+					if not self:GoToField(selectedField, generation, yield) or not self.Config.planters then
+						if yield() then return self:IsRunning(generation) end
+						self:PlanterProblem("Could not reach manual planter field " .. selectedFieldName)
+						return self:IsRunning(generation)
+					end
+					self:SetStatus("Planting " .. planterName .. " at " .. selectedFieldName)
+					local placeOK, placeResult = self:Remote("PlayerActivesCommand", { Name = planterName })
+					if not placeOK or placeResult == false then
+						self:PlanterProblem("Manual planter placement remote failed: " .. tostring(placeResult))
+						return self:IsRunning(generation)
+					end
+					-- Wait one second after the placement request, then confirm the planter before spending Glitter.
+					task.wait(1)
+					local updated, placed = self:ConfirmPlanterPlacement(#owned, generation, 1.5)
+					if placed then
+						local glitterStatus = self:UsePlanterGlitter(planterName, selectedFieldName)
+						owned = updated
+						occupiedFields[selectedFieldName], occupiedTypes[planterName] = true, true
+						cursor.next = selectedIndex % MANUAL_FIELD_SLOTS + 1
+						self:Save()
+						self:SendEventWebhook("planters", "Manual planter placed", {
+							Planter = planterName,
+							Field = selectedFieldName,
+							Queue = ("Slot %d, position %d/%d"):format(slot, selectedIndex, MANUAL_FIELD_SLOTS),
+							Glitter = glitterStatus,
+						})
+						self:Log(("Manual planter placed: %s at %s; next queue position %d"):format(
+							planterName, selectedFieldName, cursor.next
+						))
+					else
+						self:PlanterProblem("Manual planter placement was not confirmed")
+						return self:IsRunning(generation)
+					end
+				end
+			end
+		end
+	end
+	self.PlanterWarning = nil
+	self:BackoffClear("planters")
+	return self:IsRunning(generation)
+end
+
+-- Places planters for the nectars that need them most, up to three, in automatic mode.
 function App:PlantPlanters(generation, interrupt)
 	local function yield()
 		return not self.Config.planters or (interrupt ~= nil and interrupt())
@@ -11227,6 +11472,9 @@ function App:PlantPlanters(generation, interrupt)
 	if not ready then
 		self:PlanterProblem(reason)
 		return self:IsRunning(generation)
+	end
+	if self.Config.pl.manualMode then
+		return self:PlantManualPlanters(generation, interrupt)
 	end
 	local owned = self:OwnedPlanters()
 	if #owned >= 3 or not self:IsRunning(generation) then
@@ -11290,15 +11538,20 @@ function App:PlantPlanters(generation, interrupt)
 					end
 					if self:GoToField(field, generation, yield) and self.Config.planters then
 						self:SetStatus("Planting " .. selected .. " at " .. fieldName)
-						self:Remote("PlayerActivesCommand", { Name = selected })
+						local placeOK, placeResult = self:Remote("PlayerActivesCommand", { Name = selected })
+						if not placeOK or placeResult == false then
+							self:PlanterProblem("Planter placement remote failed: " .. tostring(placeResult))
+							return self:IsRunning(generation)
+						end
 						task.wait(1)
-						local updated = self:OwnedPlanters()
-						if #updated > #owned then
+						local updated, placed = self:ConfirmPlanterPlacement(#owned, generation, 1.5)
+						if placed then
+							local glitterStatus = self:UsePlanterGlitter(selected, fieldName)
 							owned = updated
 							occupiedFields[fieldName], occupiedTypes[selected] = true, true
 							self:Save()
 							self:SendEventWebhook("planters", "Planter placed", {
-								Planter = selected, Field = fieldName, Nectar = nectar.name,
+								Planter = selected, Field = fieldName, Nectar = nectar.name, Glitter = glitterStatus,
 							})
 						else
 							self:PlanterProblem("Planter placement was not confirmed")
@@ -11332,7 +11585,7 @@ function App:ManagePlanters(generation, interrupt)
 	if os.clock() < (self.NextPlanterCheck or 0) or self:BackoffLeft("planters") > 0 then
 		return self:IsRunning(generation)
 	end
-	self.NextPlanterCheck = os.clock() + 30
+	self.NextPlanterCheck = os.clock() + 5
 	local owned, supported = self:OwnedPlanters()
 	if not supported then
 		-- Some executors cannot read planter data. Only worth mentioning when planters are on.
@@ -11341,6 +11594,9 @@ function App:ManagePlanters(generation, interrupt)
 		end
 		self.NextPlanterCheck = os.clock() + 300
 		return self:IsRunning(generation)
+	end
+	if self.Config.pl.manualMode then
+		self:SyncManualPlanterQueueCursors(owned)
 	end
 	local result = self:HarvestPlanters(owned, generation, interrupt)
 	if result ~= nil then
@@ -14236,35 +14492,82 @@ function UI:BuildBossesPage()
 end
 
 function UI:BuildPlantersPage()
-	local card = self:Card(self:Page("planters", "Planters"))
-	self:Text(card, "Nectar placement priorities are organized in the Priorities tab.", T.Muted)
-	self:Toggle(card, "Auto planters", "planters")
-	self:Dropdown(card, "Preset", PlanterChoices.preset, function()
+	local page = self:Page("planters", "Planters")
+	local mode = self:Card(page, "Planter automation")
+	self:Text(mode, "Automatic mode follows nectar priority. Manual mode uses three separate planter slots, each with its own ordered five-field rotation. Existing planters still use the selected harvest percentage/time rules.", T.Muted)
+	self:Toggle(mode, "Enable planter automation", "planters")
+	self:Toggle(mode, "Use manual planter queues", "manualMode", "pl")
+
+	local automatic = self:Card(page, "Automatic nectar placement")
+	self:Text(automatic, "Used only when manual queues are disabled. Nectar priorities are organized in the Priorities tab.", T.Muted)
+	self:Dropdown(automatic, "Preset", PlanterChoices.preset, function()
 		return App.Config.pl.preset
 	end, function(value)
 		self:Set("preset", value, "pl")
+		App.Config.pl.manualMode = false
 	end)
-	self:Dropdown(card, "Allowed planters", PLANTERS, function(value)
+	self:Dropdown(automatic, "Allowed planters", PLANTERS, function(value)
 		return App.Config.pl.allowed[value] == true
 	end, function(value, selected)
 		App.Config.pl.allowed[value] = selected and true or nil
 	end, true)
-	self:Dropdown(card, "Allowed fields", FIELDS, function(value)
+	for _, kind in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
+		self:Toggle(automatic, "Farm " .. kind:sub(1, 1):upper() .. kind:sub(2) .. " nectar", kind, "pl")
+		self:Slider(automatic, "Minimum", kind .. "min", "pl", 1, 24, 1, "h")
+	end
+	self:Visible(automatic, function()
+		return not App.Config.pl.manualMode
+	end)
+
+	local manual = self:Card(page, "Manual planter rotations")
+	self:Text(manual, "Choose a different planter for each slot, then order up to five fields. None ends the queue. After a planter on a queued field is harvested, that slot continues from the next field. If it is already planted on a field in the queue after a hop/reload, the queue resumes after that field. Duplicate planter selections are cleared automatically.", T.Muted)
+	local planterChoices, fieldChoices = { "None" }, { "None" }
+	for _, name in ipairs(PLANTERS) do planterChoices[#planterChoices + 1] = name end
+	for _, name in ipairs(FIELDS) do fieldChoices[#fieldChoices + 1] = name end
+	for slot = 1, MANUAL_PLANTER_SLOTS do
+		local slotBody = self:Collapsible(manual, function()
+			return ("Slot %d — %s"):format(slot, tostring(App.Config.pl.manualPlanters[slot] or "None"))
+		end, "manual_planter_slot_" .. tostring(slot))
+		self:Dropdown(slotBody, "Planter type", planterChoices, function()
+			return App.Config.pl.manualPlanters[slot] or "None"
+		end, function(value)
+			App.Config.pl.manualPlanters[slot] = value
+			if value ~= "None" then
+				for other = 1, MANUAL_PLANTER_SLOTS do
+					if other ~= slot and App.Config.pl.manualPlanters[other] == value then
+						App.Config.pl.manualPlanters[other] = "None"
+					end
+				end
+			end
+		end)
+		for fieldIndex = 1, MANUAL_FIELD_SLOTS do
+			self:Dropdown(slotBody, "Queue field " .. tostring(fieldIndex), fieldChoices, function()
+				return App.Config.pl.manualFields[slot][fieldIndex] or "None"
+			end, function(value)
+				App.Config.pl.manualFields[slot][fieldIndex] = value
+			end)
+		end
+	end
+	self:Visible(manual, function()
+		return App.Config.pl.manualMode
+	end)
+
+	local fields = self:Card(page, "Allowed fields")
+	self:Text(fields, "This restriction also applies to fields in manual queues. Disable a field here to prevent any planter from being placed there.", T.Muted)
+	self:Dropdown(fields, "Allowed fields", FIELDS, function(value)
 		return not App.Config.pl.fieldsoff[value]
 	end, function(value, selected)
 		App.Config.pl.fieldsoff[value] = not selected and true or nil
 	end, true)
-	self:Toggle(card, "Harvest at percentage", "harvestpct", "pl")
-	self:Visible(self:Slider(card, "Harvest at", "harvestat", "pl", 1, 100, 1, "%"), function()
+
+	local harvest = self:Card(page, "Harvest rules")
+	self:Toggle(harvest, "Harvest at percentage", "harvestpct", "pl")
+	self:Visible(self:Slider(harvest, "Harvest at", "harvestat", "pl", 1, 100, 1, "%"), function()
 		return App.Config.pl.harvestpct
 	end)
-	self:Toggle(card, "Harvest after time", "harvesttime", "pl")
-	self:Slider(card, "Time to harvest", "timetoharvest", "pl", 1, 6, 1, "h")
-	self:Toggle(card, "Don't harvest smoking", "ignoresmoking", "pl")
-	for _, kind in ipairs({ "comforting", "motivating", "satisfying", "refreshing", "invigorating" }) do
-		self:Toggle(card, "Farm " .. kind:sub(1, 1):upper() .. kind:sub(2) .. " nectar", kind, "pl")
-		self:Slider(card, "Minimum", kind .. "min", "pl", 1, 24, 1, "h")
-	end
+	self:Toggle(harvest, "Harvest after time", "harvesttime", "pl")
+	self:Slider(harvest, "Time to harvest", "timetoharvest", "pl", 1, 6, 1, "h")
+	self:Toggle(harvest, "Don't harvest smoking", "ignoresmoking", "pl")
 end
 
 function UI:BuildPrioritiesPage()
